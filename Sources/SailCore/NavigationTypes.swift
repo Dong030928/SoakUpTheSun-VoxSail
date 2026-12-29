@@ -1,0 +1,454 @@
+import CoreGraphics
+import Foundation
+
+/// Only a surface's preflight, before entering its input driver, may
+/// report this condition. An in-flight failure never has this meaning.
+public struct ApplicationNotFound: LocalizedError, Sendable {
+    public let name: String
+    public init(_ name: String) { self.name = name }
+    public var errorDescription: String? { "未找到「\(name)」。请使用应用程序文件夹中的名称。" }
+}
+
+public struct ObstructedTarget: LocalizedError, Sendable {
+    public enum Reason: String, Sendable {
+        case unknown = "目标不在当前前台窗口。请先切换到目标窗口，或移开遮挡物。"
+        case missing = "目标已离开前台窗口。"
+        case outside = "目标不在前台窗口内，请检查共享的显示器。"
+        case covered = "目标被其他窗口遮挡，请移开后重试。"
+        case unresolved = "无法确认点击会落在目标窗口。"
+    }
+    public let reason: Reason
+    public var errorDescription: String? { reason.rawValue }
+    public init(reason: Reason = .unknown) { self.reason = reason }
+}
+
+/// A surface supplies observations and is the only component with an input capability.
+/// The practice surface never owns a reference to a Mac input driver.
+@MainActor public protocol WorkSurface: AnyObject {
+    var rehearsal: Bool { get }
+    func prepare() async throws
+    func awaitNeutralInput() async throws
+    func observe(_ need: CaptureNeed, displayID: UInt32?) async throws -> Snapshot
+    func refine(_ term: String, in scene: Snapshot) async throws -> [WordBox]
+    func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
+    var inputIsHeld: Bool { get }
+    func releaseInputs()
+}
+
+/// For screenshot-capable connections, OCR may run while that exact image is being
+/// processed by the planner. No different frame may be substituted for this task.
+@MainActor public protocol ScreenTextReading: WorkSurface {
+    func readLabels(in scene: Snapshot) async throws -> [WordBox]
+}
+
+/// Coordinate-only operations can check the target band on the original
+/// frame instead of waiting for unrelated text elsewhere on the screen.
+@MainActor public protocol TargetTextReading: ScreenTextReading {
+    func readTarget(near point: Spot, in scene: Snapshot) async throws -> [WordBox]
+}
+
+/// A separate, user-reviewed path for a lone, explicitly named click.
+/// Results are never appended to the text a model or form sees.
+@MainActor public protocol CaptionReviewing: WorkSurface {
+    func printedCaptions(_ literal: String, in scene: Snapshot) async throws -> [WordBox]
+}
+
+extension WorkSurface {
+    public var inputIsHeld: Bool { false }
+    public func refine(_ term: String, in scene: Snapshot) async throws -> [WordBox] { scene.words }
+    public func awaitNeutralInput() async throws { try Task.checkCancellation() }
+}
+
+public enum TravelPhase: String, Sendable {
+    case ready, preparing, reading, planning, verifying, approval, guiding, performing, waiting, question, paused,
+        finished, failed, stopped
+    public var title: String {
+        switch self {
+        case .ready: return "就绪"
+        case .preparing: return "准备中"
+        case .reading: return "正在看屏幕"
+        case .planning: return "正在规划"
+        case .verifying: return "核对目标"
+        case .approval: return "等你确认"
+        case .guiding: return "轮到你了"
+        case .performing: return "正在操作"
+        case .waiting: return "等待画面"
+        case .question: return "需要补充"
+        case .paused: return "已暂停"
+        case .finished: return "已结束"
+        case .failed: return "未完成"
+        case .stopped: return "已停止"
+        }
+    }
+    public var active: Bool {
+        ![.ready, .finished, .failed, .stopped].contains(self)
+    }
+}
+
+public struct TravelStep: Hashable, Identifiable, Sendable {
+    public let id = UUID()
+    public let label: String
+    public let symbol: String
+    public let detail: String
+    public let time: Date
+    /// True only for an input handed to the driver before the complete
+    /// proposal was received and verified. No timings or speech are stored.
+    public let streamed: Bool
+    /// Independent of model streaming. The voice activity detector may
+    /// signal quiet later than the speaker's actual last syllable.
+    public let beforeQuiet: Bool
+    public init(_ label: String, symbol: String, detail: String = "", time: Date = Date(),
+                streamed: Bool = false, beforeQuiet: Bool = false) {
+        self.label = label
+        self.symbol = symbol
+        self.detail = detail
+        self.time = time
+        self.streamed = streamed
+        self.beforeQuiet = beforeQuiet
+    }
+}
+
+public struct Trip: Identifiable, Sendable {
+    public let id: UUID
+    public var goal: String
+    public var title: String
+    static func defaultTitle(for goal: String) -> String { String(goal.prefix(40)) }
+
+    /// Adopt an accepted revision as one update. A provisional screen look
+    /// can still use a different goal without overwriting the displayed title.
+    mutating func adoptGoal(_ words: String) {
+        if words != goal { exploredAlternative = false }
+        goal = words
+        title = Self.defaultTitle(for: words)
+    }
+
+    mutating func remember(_ reply:Proposal) {
+        if reply.clearsTitle { title = Self.defaultTitle(for: goal) }
+        else if let label = reply.title?.trimmed.nilIfEmpty { title = String(label.prefix(42)) }
+        if let note = reply.memo?.trimmed.nilIfEmpty { notes.append(String(note.prefix(600))) }
+    }
+    public let started: Date
+    public var ended: Date?
+    public var steps = [TravelStep]()
+    // Ephemeral diagnostics only. Never add these to model context or usage records.
+    public private(set) var planningEvents = [String]()
+    mutating func notePlanning(_ event:String) {
+        let seconds = max(0,Int(Date().timeIntervalSince(started)))
+        let line = "+\(seconds)s  " + event
+        if planningEvents.last != line { planningEvents.append(line) }
+        if planningEvents.count > 24 { planningEvents.removeFirst(planningEvents.count - 24) }
+    }
+    var execution: ExecutionReport?
+    var speechCoverage = SpeechCoverage()
+    // Retain only a fixed category in the in-memory journal across a replan or stop.
+    public internal(set) var blockedClick: ObstructedTarget.Reason?
+    var missingApplication: String?
+    var addressEntryStep: UUID?
+    var clicks = DeliveredClicks()
+    var screenWait = ScreenWait()
+    var progressInterval = ActionInterval()
+    // Tied to one task, including when it is parked and resumed. A fresh
+    // request for the same ordinal on a later page is a separate task.
+    var issuedPosition: String?
+    var checkingPosition: Bool {
+        guard let issuedPosition else { return false }
+        return ScreenReference.position(in:goal) == issuedPosition
+    }
+    // Requested only by the live route for the first accepted plan of
+    // a goal or substantive revision. Not inferred from the model name.
+    var planFirst = false
+    // Persists across observations, transport retries and task parking.
+    var exploredAlternative = false
+    // A missing judgment can only request an observation after the
+    // authorized prefix. It cannot enable input or a new task.
+    var inspectionOnly = false
+    // A revised, still unissued instruction can take the same language-only
+    // path as a new request. Never erase the prior model accounting for it.
+    var recheckIntent = false
+    var liveOpening: LiveOpening?
+    var searchFocus: BrowserSearch.Browser?
+    public var notes = [String]()
+    public var phase: TravelPhase
+    public var result = ""
+    public var requests = 0
+    public let mode: DriveMode
+    public let rehearsal: Bool
+    public var duration: TimeInterval { (ended ?? Date()).timeIntervalSince(started) }
+    public init(goal: String, mode: DriveMode, rehearsal: Bool) {
+        self.id = UUID()
+        self.goal = goal
+        self.title = Self.defaultTitle(for: goal)
+        self.started = Date()
+        self.mode = mode
+        self.rehearsal = rehearsal
+        self.phase = .preparing
+    }
+}
+
+public struct Checkpoint: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let item: PlanItem
+    public let why: String
+    public let since: Date
+    public let app: String
+    public let monitor: Monitor
+
+    public init(item: PlanItem, why: String, on scene: Snapshot) {
+        self.id = UUID()
+        self.since = Date()
+        self.item = item
+        self.why = why
+        self.app = scene.focus.application
+        self.monitor = scene.monitor
+    }
+}
+
+public struct PointerCue: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let monitor: Monitor
+    public let position: Spot
+    public let pressed: Bool
+    public let flight: PointerFlight?
+    public init(monitor: Monitor, position: Spot, pressed: Bool = false, flight: PointerFlight? = nil) {
+        self.flight = flight
+        self.monitor = monitor
+        self.position = position
+        self.pressed = pressed
+    }
+}
+
+public struct RememberedPage: Sendable, Identifiable {
+    // Absolute privacy boundary, independent of shorter task and activity budgets.
+    static let livePrivacyLimit: TimeInterval = 30 * 60
+    var availableLocally: Bool { !live || isCurrent(on: monitorID, since: .distantPast) }
+
+    func isCurrent(on display: UInt32, since start: Date, now: Date = Date()) -> Bool {
+        monitorID == display && time >= start && time <= now && now.timeIntervalSince(time) < Self.livePrivacyLimit
+    }
+
+    public let id: Int
+    public let app: String
+    public let time: Date
+    public let thumbnail: Data?
+    public let words: [WordBox]
+    public let monitorID: UInt32
+    // Local selection metadata. Never serialize these keys or use them for input.
+    let task: UUID?
+    let live: Bool
+    let step: Int?
+    let view: PageHistory.View
+    let bytes: Int
+
+    public init(id: Int, snapshot: Snapshot, thumbnail: Data?) {
+        self.init(id: id, snapshot: snapshot, thumbnail: thumbnail, task: nil, live: false, step: nil)
+    }
+    init(id: Int, snapshot: Snapshot, thumbnail: Data?, task: UUID?, live: Bool, step: Int?) {
+        self.id = id
+        self.app = snapshot.focus.application
+        self.time = snapshot.taken
+        self.words = Array(snapshot.words.prefix(160))
+        self.thumbnail = thumbnail
+        self.monitorID = snapshot.monitor.id
+        self.task = task
+        self.live = live
+        self.step = step
+        self.view = PageHistory.View(snapshot)
+        self.bytes = words.reduce((thumbnail?.count ?? 0) + app.utf8.count) {
+            $0 + MemoryLayout<WordBox>.stride + $1.text.utf8.count
+        }
+    }
+}
+
+public struct PlanningContext: Sendable {
+    public var trip: Trip
+    public var scene: Snapshot
+    public var recent: [Trip]
+    public var markup: [OverlayItem]
+    public var pages: [RememberedPage]
+    public var recalled: RememberedPage?
+    public var comparison: [RememberedPage] = []
+    var historyFrames: [RememberedPage] = []
+    var labelReading: Task<[WordBox], Error>?
+    var returnView: Data?
+    var markReview: MarkReview.Reason?
+    var verifyReceiptOnly = false
+    var missedAt: Spot?
+    var avoidMarks: [Patch] = []
+    public var crop: Patch?
+    public var feedback: String
+    var reportTools: (@MainActor @Sendable (String) -> Void)?
+    var allowHedge = true
+    var retryingPlan = false
+    var automaticOperation = false
+    var directOperation: Bool {
+        automaticOperation && trip.mode == .automatic && !AutomaticInquiry.explicitlyRequested(in: trip.goal)
+    }
+    var mayHedge: (@MainActor @Sendable (String) -> Bool)?
+    var requestAnother: (@MainActor @Sendable () throws -> Void)?
+    // Exists only for an admitted foreground operation. A passive preview,
+    // a background draft or the model itself cannot enable this channel.
+    var stepStream: StepStream?
+    var preparedSteps: PreparedSteps?
+    var visualOpening: VisualOpening?
+    var duringSpeech = false
+    var resumingElsewhere = false
+    var taskSlots: [SpokenContext.Slot] = []
+    public var canAct: Bool { trip.mode != .coach }
+    public init(
+        trip: Trip, scene: Snapshot, recent: [Trip] = [], markup: [OverlayItem] = [],
+        pages: [RememberedPage] = [], recalled: RememberedPage? = nil, crop: Patch? = nil, feedback: String = ""
+    ) {
+        self.trip = trip
+        self.scene = scene
+        self.recent = recent
+        self.markup = markup
+        self.pages = pages
+        self.recalled = recalled
+        self.crop = crop
+        self.feedback = feedback
+    }
+}
+
+public struct Proposal: Sendable, Equatable {
+    public enum Outcome: String, Sendable { case observe, complete, guide }
+    public var title: String?
+    var clearsTitle: Bool
+    public var memo: String?
+    public var instructions: [Instruction]
+    public var after: Outcome
+    // The ID comes from our own transport. No model output sets this field.
+    var privateReply: UUID?
+    // A light first look cannot consume the live model's request to
+    // reason about the remainder of a longer task.
+    var preservePlanning = false
+    public var sequence: Bool
+    public init(
+        _ actions: [Instruction], after: Outcome = .observe, title: String? = nil, memo: String? = nil,
+        sequence: Bool = false, clearsTitle: Bool = false
+    ) {
+        self.clearsTitle = clearsTitle
+        self.sequence = sequence
+        instructions = actions
+        self.after = after
+        self.title = title
+        self.memo = memo
+    }
+}
+
+extension Proposal {
+    // A drawing is a visible change. A keyboard or pointer request that
+    // follows it in the same reply is based on an unseen version of the UI.
+    // Keep its receipt slot as skipped and require a new observation.
+    var untilNextView: ArraySlice<Instruction> {
+        var ink = false
+        for (index,step) in instructions.enumerated() {
+            switch step {
+            case .direct(let item):
+                if ink && item.action.changesDesktop { return instructions[..<index] }
+                switch item.action {
+                case .paint,.revise,.erase,.recall,.recallMark: ink = true
+                default: if item.replyPin != nil { ink = true }
+                }
+            case .locate(_, .mark): ink = true
+            case .locate,.holdPointer: if ink { return instructions[..<index] }
+            case .read: break
+            }
+        }
+        return instructions[...]
+    }
+}
+
+@MainActor public protocol ScreenPlanner: AnyObject {
+    var continuity: Bool { get }
+    var requestsImageFirst: Bool { get }
+    var usesNamedControls: Bool { get }
+    var checksExplicitEntries: Bool { get }
+    func endTurn()
+    func disconnect()
+    func propose(_ context: PlanningContext, preview: @escaping @MainActor (PlanProgress) -> Void) async throws
+        -> Proposal
+}
+
+extension ScreenPlanner {
+    public var continuity: Bool { false }
+    public var requestsImageFirst: Bool { false }
+    public var usesNamedControls: Bool { false }
+    public var checksExplicitEntries: Bool { false }
+    public func endTurn() { disconnect() }
+    public func disconnect() {}
+}
+
+public enum InputTouch: Sendable {
+    case tap(CGPoint)
+    case scroll, key
+}
+
+public enum Pace: String, CaseIterable, Codable, Sendable, Identifiable {
+    case gentle, regular, brisk
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .gentle: return "舒缓"
+        case .regular: return "适中"
+        case .brisk: return "快速"
+        }
+    }
+    public var travelMilliseconds: Int {
+        switch self {
+        case .gentle: return 420
+        case .regular: return 220
+        case .brisk: return 85
+        }
+    }
+}
+
+/// The desktop honors the selected drive mode. Rehearsals and clients that
+/// have made no such selection retain the additional risk-based checkpoints.
+public enum StepReview: Sendable { case sensitiveActions, selectedMode }
+
+public struct NavigationPolicy: Sendable {
+    public var stepReview: StepReview = .sensitiveActions
+    public var runsDirectly: Bool { mode == .automatic && stepReview == .selectedMode }
+    public var mode: DriveMode
+    public var pace: Pace
+    public var steps: Int
+    public var requests: Int
+    public var displayID: UInt32?
+    public var localIntents = false
+    package var typedSite: WebsiteVisit?
+    public var visualIntent = false
+    /// Continuous conversation alone never authorizes a local submission.
+    public var continuousLive = false
+    /// Local speech identity, never included in provider prompts.
+    package var speechTurn: Int?
+    package var liveCommand: (@MainActor @Sendable (String) -> LiveCommand.State)?
+    public var canReviewMarks: (@MainActor @Sendable () -> Bool)?
+    public var liveSeesScreen: (@MainActor @Sendable () -> Bool)?
+    var focusBrowser: BrowserSearch.Browser?
+    var visualOpening: VisualOpening?
+    /// Filled only for an active speaking turn after a duplex verdict.
+    public var liveApplicationNames: Set<String> = []
+    public var searchProvider: BrowserSearch.Provider = .bing
+    public var preferPlanner: Bool
+    public var keepPictures: Bool
+    public var followMarks: Bool
+    public var cadence = Cadence()
+    public var boundary: Boundary
+    public init(
+        mode: DriveMode = .review, pace: Pace = .regular, steps: Int = 40, requests: Int = .max,
+        displayID: UInt32? = nil, preferPlanner: Bool = false, keepPictures: Bool = true, followMarks: Bool = true,
+        boundary: Boundary = Boundary()
+    ) {
+        self.mode = mode
+        self.pace = pace
+        self.steps = max(1, min(steps, 120))
+        // The item count still participates in reporting and saved-task
+        // reconciliation. An unlimited policy imposes no per-trip cutoff.
+        self.requests = requests == .max ? .max : max(1, min(requests, 60))
+        self.displayID = displayID
+        self.preferPlanner = preferPlanner
+        self.keepPictures = keepPictures
+        self.followMarks = followMarks
+        self.boundary = boundary
+    }
+}

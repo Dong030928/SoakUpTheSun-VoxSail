@@ -1,0 +1,653 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import SailCore
+
+@MainActor public enum Applications {
+    static let aliases: [String: String] = [
+        "备忘录": "com.apple.Notes", "笔记": "com.apple.Notes", "notes": "com.apple.Notes",
+        "计算器": "com.apple.calculator", "calculator": "com.apple.calculator", "日历": "com.apple.iCal",
+        "calendar": "com.apple.iCal",
+        "文本编辑": "com.apple.TextEdit", "文本编辑器": "com.apple.TextEdit", "记事本": "com.apple.TextEdit",
+        "textedit": "com.apple.TextEdit",
+        "访达": "com.apple.finder", "finder": "com.apple.finder", "邮件": "com.apple.mail", "mail": "com.apple.mail",
+        "提醒事项": "com.apple.reminders", "reminders": "com.apple.reminders", "音乐": "com.apple.Music",
+        "地图": "com.apple.Maps",
+        "信息": "com.apple.MobileSMS", "照片": "com.apple.Photos", "预览": "com.apple.Preview", "翻译": "com.apple.Translate",
+        "safari": "com.apple.Safari", "safari浏览器": "com.apple.Safari", "苹果浏览器": "com.apple.Safari",
+        "系统设置": "com.apple.systempreferences", "设置": "com.apple.systempreferences", "appstore": "com.apple.AppStore",
+        "时钟": "com.apple.clock", "天气": "com.apple.weather", "无边记": "com.apple.freeform", "图书": "com.apple.iBooksX",
+        "chrome": "com.google.Chrome", "谷歌浏览器": "com.google.Chrome", "googlechrome": "com.google.Chrome",
+        "edge": "com.microsoft.edgemac", "火狐": "org.mozilla.firefox", "firefox": "org.mozilla.firefox",
+        "微信": "com.tencent.xinWeChat", "wechat": "com.tencent.xinWeChat", "钉钉": "com.alibaba.DingTalkMac",
+        "飞书": "com.electron.lark", "钉钉会议": "com.alibaba.DingTalkMac", "qq": "com.tencent.qq",
+        "word": "com.microsoft.Word", "excel": "com.microsoft.Excel", "ppt": "com.microsoft.Powerpoint",
+        "keynote": "com.apple.iWork.Keynote", "pages": "com.apple.iWork.Pages", "numbers": "com.apple.iWork.Numbers",
+    ]
+    public static let liveNames: Set<String> = Set(aliases.compactMap { key, bundle in
+        Boundary.restricted(bundle) ? nil : key
+    }).union(["浏览器", "browser"])
+
+    public static func resolve(_ input: String) throws -> URL {
+        guard Boundary.permitsAppName(input) else { throw SailError("请提供已安装的应用名称。") }
+        let normalized = input.normalized
+        let workspace = NSWorkspace.shared
+        var result: URL?
+        if normalized == "浏览器" || normalized == "browser" {
+            if let scheme = URL(string: "https://example.org/") { result = workspace.urlForApplication(toOpen: scheme) }
+        } else if let identifier = aliases[normalized] {
+            result = workspace.urlForApplication(withBundleIdentifier: identifier)
+        }
+        if result == nil {
+            let roots = [
+                "/System/Applications", "/System/Applications/Utilities", "/Applications", "/Applications/Utilities",
+                NSHomeDirectory() + "/Applications",
+            ]
+            let candidates: Set<URL> = Set(
+                roots.flatMap { path -> [URL] in
+                    let dir = URL(fileURLWithPath: path, isDirectory: true)
+                    return
+                        ((try? FileManager.default.contentsOfDirectory(
+                            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+                        .filter { url in
+                            guard url.pathExtension == "app" else { return false }
+                            let name = url.deletingPathExtension().lastPathComponent.normalized
+                            if name == normalized { return true }
+                            let localized = FileManager.default.displayName(atPath: url.path).normalized
+                            return localized == normalized || localized == normalized + ".app"
+                        }
+                })
+            guard candidates.count == 1 else {
+                if candidates.isEmpty { throw ApplicationNotFound(input) }
+                throw SailError("有多个同名应用，请先手动切换到目标应用。")
+            }
+            result = candidates.first
+        }
+        guard let url = result?.resolvingSymlinksInPath(), url.isFileURL, url.pathExtension == "app",
+            let bundle = Bundle(url: url), let id = bundle.bundleIdentifier, id != Bundle.main.bundleIdentifier,
+            bundle.object(forInfoDictionaryKey: "CFBundlePackageType") as? String == "APPL"
+        else {
+            throw SailError("不能将该目标作为应用程序打开。")
+        }
+        guard !Boundary.restricted(id) || id == "com.apple.systempreferences" else {
+            throw SailError("请亲自打开和操作受保护的应用。")
+        }
+        return url
+    }
+
+    static func open(_ name: String) async throws {
+        let url = try resolve(name)
+        try Task.checkCancellation()
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.addsToRecentItems = false
+        let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+        try Task.checkCancellation()
+        try await waitForFront(app)
+    }
+
+    static func search(_ query: BrowserSearch) async throws {
+        try await browse(query.destination(), with: query.browser)
+    }
+
+    static func browse(_ url: URL, with preferred: BrowserSearch.Browser) async throws {
+        let browser = try resolve(preferred.name)
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.addsToRecentItems = false
+        try Task.checkCancellation()
+        let app = try await NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: config)
+        // Once handed to the browser, never retry this request on a focus timeout.
+        try Task.checkCancellation()
+        try await waitForFront(app)
+    }
+
+    static func waitForFront(_ app: NSRunningApplication) async throws {
+        for _ in 0..<65 {
+            try Task.checkCancellation()
+            if app.isTerminated { break }
+            if app.processIdentifier == SystemView.foreground?.processIdentifier && app.isFinishedLaunching {
+                try await Task.sleep(for: .milliseconds(150))
+                if app.processIdentifier == SystemView.foreground?.processIdentifier { return }
+            }
+            try await Task.sleep(for: .milliseconds(95))
+        }
+        throw SailError("目标应用没有进入前台，已取消后续动作。")
+    }
+}
+
+@MainActor public final class MacSurface: BrowserChecking, SettlingSurface, PointerPresenting, AdaptiveCaptureSurface {
+    package var suppressPointerMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    package func pointerAnchor(on screen: Monitor) -> Spot? {
+        guard let location = CGEvent(source: nil)?.location, screen.bounds.contains(location) else { return nil }
+        return screen.normalized(location)
+    }
+
+    public var desktopLaunchNames: Set<String>? {
+        guard sharedDisplay != nil else { return nil }
+        if let app = SystemView.external {
+            // Closing the last browser window can leave the browser active.
+            // A windowless application can be relaunched, never clicked.
+            guard let bundle = app.bundleIdentifier, !Boundary.restricted(bundle),
+                  app.activationPolicy == .regular,
+                  SystemView.frontWindow(process:app.processIdentifier,windows:SystemView.windows()) == nil,
+                  !SystemView.current().0.secure
+            else { return nil }
+        }
+        return Applications.liveNames
+    }
+
+    public func browserIsFrontmost(_ browser: BrowserSearch.Browser) -> Bool {
+        guard let expected = try? Applications.resolve(browser.name),
+              let foreground = SystemView.foreground?.bundleURL else { return false }
+        return foreground.resolvingSymlinksInPath() == expected.resolvingSymlinksInPath()
+    }
+
+    public let rehearsal = false
+    private let reader = ScreenReader()
+    package func activeBurstRate(for display: UInt32) -> Int? {
+        reader.activeBurstRate(for: display)
+    }
+    private let driver = InputDriver.mac()
+    /// The user may enable this locally until quit. Never persisted.
+    public var checksShortRanges = false
+    public var speed: Pace = .regular
+    public var cadence = Cadence() {
+        didSet {
+            let profile = cadence.normalized
+            captureFPS = profile.fps
+            reader.adaptiveFrameRate = profile.adaptiveCapture
+        }
+    }
+    private var beforeValidation: CGPoint?
+    public var captureFPS = Cadence().fps {
+        didSet {
+            reader.adaptiveFrameRate = false
+            reader.frameRate = captureFPS == 0 ? 0 : min(60, max(5, captureFPS))
+        }
+    }
+    public var previous: NSRunningApplication?
+    private var sharedDisplay: Monitor?
+    private var focusRequest: (pid: pid_t, until: ContinuousClock.Instant)?
+    public var reserved = Set<Chord>()
+    public var covered: (CGPoint) -> Bool = { _ in false }
+    public var automaticOperation: () -> Bool = { false }
+    public var readyForInput: () -> Bool = { false }
+    public var beforePrepare: () -> Void = {}
+
+    public init() {
+        previous = SystemView.external
+        reader.frameRate = captureFPS
+        reader.adaptiveFrameRate = cadence.adaptiveCapture
+    }
+
+    /// Ordering the dashboard out does not necessarily transfer activation.
+    /// Restore only a visible, ordinary window on the chosen display, and
+    /// only while VoxSail still owns the foreground. Don't launch any app.
+    public func beginSharing(_ screen: Monitor, returningFocus: Bool) {
+        sharedDisplay = screen
+        focusRequest = nil
+        if returningFocus { yieldDashboard(on: screen) }
+    }
+
+    public func endSharing() {
+        sharedDisplay = nil
+        focusRequest = nil
+    }
+
+    private func yieldDashboard(on screen: Monitor) {
+        guard NSApp.isActive, SystemView.foreground?.processIdentifier == SystemView.thisPID,
+              let pid = SystemView.returnCandidate(previous: previous?.processIdentifier,
+                                                  windows: SystemView.windows(), screen: screen),
+              let app = NSRunningApplication(processIdentifier: pid),
+              app.activationPolicy == .regular, app.isFinishedLaunching, !app.isTerminated, !app.isHidden,
+              let bundle = app.bundleIdentifier, bundle != Bundle.main.bundleIdentifier,
+              !Boundary.restricted(bundle),
+              !SystemView.current().0.secure,
+              AccessibilityProbe.focused(process: pid)?.secure != true,
+              SystemView.foreground?.processIdentifier == SystemView.thisPID else { return }
+        NSApp.yieldActivation(to: app)
+        if app.activate(options: []) {
+            focusRequest = (pid, .now.advanced(by: .milliseconds(800)))
+        }
+    }
+
+    public func prepare() async throws {
+        try Task.checkCancellation()
+        if let screen = sharedDisplay {
+            beforePrepare()
+            if let request = focusRequest, request.until <= .now || SystemView.external != nil { focusRequest = nil }
+            if focusRequest == nil { yieldDashboard(on: screen) }
+            return
+        }
+        let active = SystemView.external ?? previous
+        beforePrepare()
+        if let app = active, !app.isTerminated, app.processIdentifier != SystemView.thisPID,
+            app.processIdentifier != SystemView.foreground?.processIdentifier
+        {
+            NSApp.yieldActivation(to: app)
+            _ = app.activate(options: [])
+            try await Applications.waitForFront(app)
+        }
+    }
+
+    public func newSpeechTurn() {
+        reader.speechStarted = ProcessInfo.processInfo.systemUptime
+    }
+
+    public func observe(_ need: CaptureNeed, displayID: UInt32?) async throws -> Snapshot {
+        try await observe(need, displayID: displayID, requireFresh: false)
+    }
+
+    package func observeFreshImage(displayID: UInt32?) async throws -> Snapshot {
+        try await observe(.image, displayID: displayID, requireFresh: true)
+    }
+
+    private func observe(_ need: CaptureNeed, displayID: UInt32?, requireFresh: Bool) async throws -> Snapshot {
+        try Task.checkCancellation()
+        // Only wait for our own pending activation. A native launch/search
+        // needs no other app, and an input recheck must never change target.
+        if need != .metadata, !reader.strict, let request = focusRequest {
+            focusRequest = nil
+            while ContinuousClock.now < request.until {
+                let front = SystemView.foreground?.processIdentifier
+                if let front, front != SystemView.thisPID {
+                    guard front == request.pid else {
+                        throw SailError("前台窗口已更换，请在目标窗口重新发出指令。")
+                    }
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        let desktop = sharedDisplay.map { $0.id == displayID && CGDisplayBounds($0.id) == $0.bounds } == true
+        return try await reader.read(need, displayID: displayID, adaptive: automaticOperation(),
+                                     allowDesktop: desktop, requireFresh: requireFresh)
+    }
+
+    public func refine(_ term: String, in scene: Snapshot) async throws -> [WordBox] {
+        try await TextVision.refine(term, scene: scene)
+    }
+    private var hardwareIsIdle: Bool {
+        var flags = CGEventSource.flagsState(.hidSystemState)
+        var buttons = NSEvent.pressedMouseButtons
+        // Ignore only the exact input under our current lease. The event
+        // monitor still revokes it on any untagged physical event.
+        switch driver.retained {
+        case .modifier(let mod): flags.remove(KeyboardLayout.physical(mod).1)
+        case .button(let side,_): buttons &= ~(side == .secondary ? 2 : 1)
+        default: break
+        }
+        return flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift]).isEmpty && buttons == 0
+    }
+    public func awaitNeutralInput() async throws {
+        // Global hotkeys fire on key-down. Do not pass those modifiers through to the
+        // target. A fresh screenshot still follows this wait, before any actual input.
+        beforeValidation = nil
+        var still = PointerQuietTime(cadence)
+        while true {
+            try Task.checkCancellation()
+            let position = SystemView.mouse
+            switch still.check(
+                point: position, hardwareIdle: hardwareIsIdle, time: ProcessInfo.processInfo.systemUptime)
+            {
+            case .allow:
+                reader.strict = true
+                beforeValidation = position
+                return
+            case .giveUp: throw SailError("检测到你仍在操作键鼠，已放弃本次输入。")
+            case .wait: try await Task.sleep(for: still.nextCheck)
+            }
+        }
+    }
+    public var inputIsHeld: Bool { driver.sustained }
+    public func releaseInputs() {
+        driver.releaseAll()
+        beforeValidation = nil
+        reader.clear()
+    }
+
+    public func perform(_ item: PlanItem, verified: Snapshot, progress: @escaping @MainActor (Int) -> Void) async throws
+    {
+        try Boundary(reserved: reserved).validate(item.action)
+        if case .visit(let site) = item.action {
+            try await Applications.browse(site.url, with: .system)
+            return
+        }
+        if case .webSearch(let query) = item.action {
+            try await Applications.search(query)
+            return
+        }
+        if case .launch(let app) = item.action {
+            try await Applications.open(app)
+            return
+        }
+        guard SystemView.canControl() else { throw SailError("请先在「权限」中允许辅助功能，才能代你操作。") }
+        guard readyForInput() else { throw SailError("无法监听人工接管。请检查输入监控权限后重试。") }
+        try Task.checkCancellation()
+        let expected = verified.focus
+        let monitor = verified.monitor
+        let desktop = expected.isDesktop && sharedDisplay == monitor
+        guard expected.process > 0, expected.process != SystemView.thisPID || desktop else { throw SailError("声帆不会向自己的窗口输入。") }
+        guard !verified.focus.secure, !Boundary.restricted(expected.bundle) else { throw SailError("请亲自操作当前窗口。") }
+        var effective = item.action
+        if let operation = item.browserNavigation {
+            guard BrowserNavigation.supports(expected.bundle), !expected.isDesktop, expected.window != 0,
+                  !driver.sustained, automaticOperation(), sharedDisplay == nil || sharedDisplay == monitor,
+                  case .key(let key) = effective, key.description == operation.shortcut
+            else { throw SailError("浏览器已切换，未发送标签页快捷键。") }
+        }
+        if case .scroll(let amount, nil) = effective {
+            let current = SystemView.mouse
+            let spot = monitor.bounds.contains(current) ? monitor.normalized(current) : Spot(0.5, 0.5)
+            effective = .scroll(amount, spot)
+        }
+        // A desktop frame has no keyboard recipient. Resolve visible pointer
+        // targets on the shared monitor; observe again after activation.
+        if desktop {
+            switch effective {
+            case .click, .hover, .scroll: break
+            default: throw SailError("桌面没有输入焦点。请先选中目标或打开应用。")
+            }
+        }
+        var desktopTarget: SystemView.VisibleWindow?
+        let recipient: UInt32?
+        if let p = effective.point {
+            let position = monitor.position(p)
+            guard !covered(position) else { throw SailError("提示栏遮住了目标，请移动提示栏后再试。") }
+            let automatic: Bool
+            if case .click = effective { automatic = automaticOperation() } else { automatic = false }
+            if desktop {
+                desktopTarget = try SystemView.desktopTarget(at: position, on: monitor)
+                recipient = nil
+            } else {
+                do {
+                    recipient = try SystemView.checkOwner(at: position, expected: expected, automaticClick: automatic)
+                } catch let blocked as ObstructedTarget {
+                    // The Dock and Finder desktop can remain visible beside a
+                    // regular app. An unrelated overlapping app is not the Dock.
+                    guard automatic, sharedDisplay == monitor,
+                          let target = try? SystemView.desktopTarget(at: position, on: monitor),
+                          let id = NSRunningApplication(processIdentifier: target.process)?.bundleIdentifier?.lowercased(),
+                          id == "com.apple.dock" || (id == "com.apple.finder" && target.layer < 0)
+                    else { throw blocked }
+                    desktopTarget = target
+                    recipient = nil
+                }
+            }
+            if case .drag(_, let end) = item.action {
+                guard !covered(monitor.position(end)) else { throw SailError("拖动终点被提示栏遮挡。") }
+                try SystemView.checkOwner(at: monitor.position(end), expected: expected)
+            }
+        } else {
+            recipient = nil
+        }
+        guard hardwareIsIdle else { throw SailError("请先松开键盘修饰键和鼠标按键。") }
+        guard let previousPosition = beforeValidation else { throw SailError("输入前缺少键鼠检查。") }
+        beforeValidation = nil
+        let q = SystemView.mouse
+        guard hypot(previousPosition.x - q.x, previousPosition.y - q.y) < 2 else {
+            throw SailError("画面核对时检测到鼠标移动，本步已取消。")
+        }
+        // A browser's suggestions can temporarily become the leading
+        // Quartz surface while AX still has the original editor. Retain
+        // only the window identity and the count of the submitted prefix.
+        let editorWindow: AccessibilityProbe.WindowWitness?
+        var prefixUnits = 0
+        var typedUnits: [Int] = []
+        if case .text(let value) = effective, automaticOperation(), sharedDisplay == monitor,
+           expected.field != nil, expected.textFocus == true, expected.window != 0,
+           let rect = verified.windowBounds, let owner = SystemView.foreground {
+            editorWindow = AccessibilityProbe.WindowWitness(focus:expected,bounds:rect,owner:owner)
+            if editorWindow != nil { typedUnits = value.map { String($0).utf16.count } }
+        } else { editorWindow = nil }
+        let native: InputDriver.NativeInput?
+        if effective == .otherWindow {
+            guard let destination = item.destinationWindow, destination == verified.otherWindow,
+                  automaticOperation(), !driver.sustained, sharedDisplay == nil || sharedDisplay == monitor,
+                  let peer = SystemView.sibling(of: expected, in: SystemView.windows(), on: monitor),
+                  peer.id == destination else { throw SailError("另一个窗口已改变，未执行切换。") }
+            native = { [self] check in
+                let raised = AccessibilityProbe.raise(process: expected.process, matching: peer.bounds) {
+                    guard (try? check()) != nil, hardwareIsIdle, automaticOperation(),
+                          SystemView.current().0.sameWindow(as: expected),
+                          let current = SystemView.sibling(of: expected, in: SystemView.windows(), on: monitor)
+                    else { return false }
+                    return current.id == peer.id && current.bounds == peer.bounds
+                }
+                guard raised else { throw SailError("没有确认窗口切换，已停止本步。") }
+                return true
+            }
+        } else if case .click(let spot, .single) = effective, !driver.sustained, !desktop, desktopTarget == nil,
+                  automaticOperation(), sharedDisplay == nil || sharedDisplay == monitor,
+                  let label = ControlActivation.candidate(item, verified: verified, recipient: recipient) {
+            native = { [self] check in
+                try ControlActivation.perform(label: label, at: monitor.position(spot), in: expected) {
+                    try check()
+                    let pointer = SystemView.mouse
+                    guard automaticOperation(), hardwareIsIdle, hypot(pointer.x - q.x, pointer.y - q.y) < 2,
+                          SystemView.current().0.sameWindow(as: expected)
+                    else { throw SailError("操作前窗口或鼠标发生变化，已停止点击。") }
+                }
+            }
+        } else { native = nil }
+        var lastCheck = -Double.infinity
+        try await driver.apply(
+            effective, on: monitor, speed: speed, native: native,
+            guardInput: { [weak self] in
+                guard let self, readyForInput(), !IsSecureEventInputEnabled(),
+                    CGDisplayBounds(monitor.id) == monitor.bounds
+                else {
+                    throw SailError("焦点、权限或屏幕已改变，本次输入已停止。")
+                }
+                if let desktopTarget, let spot = effective.point {
+                    let p = monitor.position(spot)
+                    let current = SystemView.current(desktopOn: monitor.id).0
+                    guard sharedDisplay == monitor, !covered(p), hardwareIsIdle,
+                          !current.secure, !Boundary.restricted(current.bundle),
+                          current.sameWindow(as: expected) || current.process == desktopTarget.process else {
+                        throw SailError("桌面目标已改变，已停止操作。")
+                    }
+                    guard let live = try? SystemView.desktopTarget(at: p, on: monitor),
+                          live.id == desktopTarget.id, live.process == desktopTarget.process else {
+                        throw SailError("点击前桌面项目被遮挡，已停止。")
+                    }
+                    return
+                }
+                guard !desktop, let active = SystemView.external,
+                      active.processIdentifier == expected.process, active.launchDate == expected.launched else {
+                    throw SailError("焦点已改变，本次输入已停止。")
+                }
+                if let target = effective.point, driver.pressedCount == 0 || driver.retained != nil {
+                    let p = monitor.position(target)
+                    guard !covered(p), hardwareIsIdle else { throw SailError("点击位置被遮挡或你正在操作键鼠。") }
+                    if let recipient {
+                        guard automaticOperation(), SystemView.eventWindow(at: p) == recipient else {
+                            throw SailError("点击前接收窗口已改变，已停止。")
+                        }
+                    } else {
+                        try SystemView.validateCurrentOwner(at: p, expected: expected)
+                    }
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                // Focus can move between fields of the same app. Verify
+                // window and element identity before every text event.
+                if case .text = item.action {
+                    try Task.checkCancellation()
+                } else if now - lastCheck < 0.08 {
+                    return
+                }
+                // A successful shortcut may itself change the active tab.
+                // Check its recipient only before key-down, never on release.
+                let beforeKey: Bool
+                if case .key = item.action { beforeKey = !lastCheck.isFinite } else { beforeKey = false }
+                lastCheck = now
+                let title = beforeKey && item.isBrowserShortcut(in: expected.bundle) ? verified.browserTitleID : nil
+                let rows = title.map { _ in SystemView.windows(browser: expected.process) }
+                let (focus, rect) = SystemView.current(visibleWindows: rows)
+                guard !focus.secure else { throw SailError("已切入受保护输入框，停止输入。") }
+                if beforeKey {
+                    guard focus.field == expected.field, focus.textFocus == expected.textFocus else {
+                        throw SailError("按键前输入焦点已切换。")
+                    }
+                    if let title, let rows {
+                        guard rect == verified.windowBounds, SystemView.browserTitleID(of: focus, in: rows) == title else {
+                            throw SailError("按键前浏览器标签页已更换，本步已取消。")
+                        }
+                    }
+                }
+                if !focus.sameWindow(as:expected) {
+                    // Never redirect, retype the prefix or resume a submitted action.
+                    guard case .text = effective, prefixUnits > 0, let editorWindow,
+                          sharedDisplay == monitor, automaticOperation(), hardwareIsIdle,
+                          focus.process == expected.process, focus.bundle == expected.bundle,
+                          focus.launched == expected.launched, focus.textFocus == true, focus.field == expected.field,
+                          let original = SystemView.windows().first(where: {
+                              $0.process == expected.process && $0.id == expected.window && $0.layer == 0
+                          }), original.bounds.intersects(monitor.bounds),
+                          editorWindow.verifies(expected,bounds:original.bounds), editorWindow.isFront(),
+                          AccessibilityProbe.insertionAtEnd(ofUTF16:prefixUnits,expected:expected),
+                          SystemView.external?.processIdentifier == expected.process, !IsSecureEventInputEnabled()
+                    else { throw SailError("执行前窗口已变化。") }
+                }
+                if case .text = item.action,
+                    focus.field != expected.field || focus.textFocus == false
+                        || (expected.textFocus == true && focus.textFocus != true)
+                {
+                    throw SailError("输入框已切换。")
+                }
+            },
+            progress: { count in
+                if count > 0 && count <= typedUnits.count { prefixUnits += typedUnits[count-1] }
+                progress(count)
+            })
+        if let destination = item.destinationWindow, effective == .otherWindow {
+            // Never request a second AXRaise to compensate for a late frame.
+            for delay in [0, 25, 50, 100, 150] {
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                try Task.checkCancellation()
+                let front = SystemView.current().0
+                guard front.process == expected.process, front.launched == expected.launched, !front.secure else { break }
+                if front.window == destination { return }
+                if !front.sameWindow(as: expected) { break }
+            }
+            throw SailError("未确认目标窗口已到前台，已停止后续输入。")
+        }
+    }
+}
+
+extension MacSurface: TargetTextReading {
+    public func readTarget(near point: Spot, in scene: Snapshot) async throws -> [WordBox] {
+        guard let image = scene.image, point.valid, !scene.focus.secure, !Boundary.restricted(scene.focus.bundle)
+        else { throw SailError("无法核对点按区域。") }
+        let height = Double(image.height)
+        let extent = min(height, max(220, ceil(height * 0.2)))
+        let top = max(0, min(height - extent, floor(height * point.y - extent / 2)))
+        guard extent < height, let band = image.cropping(to:CGRect(x:0,y:top,width:Double(image.width),height:extent))
+        else { return try await readLabels(in:scene) }
+        let words = try await TextVision.readFrame(band)
+        return words.map { word in
+            let area = word.area
+            return WordBox(word.text, Patch(area.x,(top + area.y * extent) / height,area.w,area.h * extent / height),
+                           requiresReview:word.requiresReview)
+        }
+    }
+
+    public func readLabels(in scene: Snapshot) async throws -> [WordBox] {
+        guard let image = scene.image, !scene.focus.secure, !Boundary.restricted(scene.focus.bundle)
+        else { throw SailError("无法在本机核对当前画面。") }
+        return try await TextVision.readFrame(image)
+    }
+}
+
+extension MacSurface: WindowReturning {
+    public func bookmark(for focus: Focus) -> WindowBookmark? {
+        guard !focus.secure, !Boundary.restricted(focus.bundle), focus.process > 0, focus.window != 0,
+            SystemView.canControl(), focus.process != SystemView.thisPID,
+            let owner = SystemView.foreground, owner.processIdentifier == focus.process,
+            let top = SystemView.frontWindow(process: focus.process, windows: SystemView.windows()),
+            top.id == focus.window,
+            let witness = AccessibilityProbe.WindowWitness(focus: focus, bounds: top.bounds, owner: owner),
+            SystemView.current().0.sameWindow(as: focus), witness.isFront()
+        else { return nil }
+        return { [weak self] requested in
+            guard let self, requested.sameWindow(as: focus) else { throw SailError("原窗口的记录已失效。") }
+            try await self.returnToWindow(requested, witness: witness)
+        }
+    }
+
+    /// A request to return may only raise an existing window in the original process.
+    /// A second instance, a replacement document and a minimized window are never substitutes.
+    public func returnToWindow(_ focus: Focus) async throws {
+        try await returnToWindow(focus, witness: nil)
+    }
+    private func returnToWindow(_ focus: Focus, witness: AccessibilityProbe.WindowWitness?) async throws {
+        try Task.checkCancellation()
+        let unavailable = SailError("找不到原来的「\(focus.application)」窗口。请先显示原窗口，再选择这个暂存任务。")
+        guard !focus.secure, !Boundary.restricted(focus.bundle), focus.process > 0, focus.window != 0,
+            focus.process != SystemView.thisPID,
+            let application = NSRunningApplication(processIdentifier: focus.process),
+            application.bundleIdentifier == focus.bundle, !application.isTerminated,
+            application.launchDate == focus.launched
+        else { throw unavailable }
+        let visible = SystemView.windows().filter { $0.layer == 0 && $0.process == focus.process }
+        guard let target = visible.first(where: { $0.id == focus.window }) else { throw unavailable }
+        guard witness?.verifies(focus, bounds: target.bounds) != false else { throw unavailable }
+        if SystemView.current().0.sameWindow(as: focus) {
+            guard witness?.isFront() != false else { throw unavailable }
+            return
+        }
+        guard SystemView.canControl(), readyForInput() else { throw unavailable }
+        try Task.checkCancellation()
+        if visible.first?.id != focus.window {
+            if let witness {
+                guard witness.raise(focus, bounds: target.bounds) else { throw unavailable }
+            } else {
+                guard visible.filter({ AccessibilityProbe.sameFrame($0.bounds, target.bounds) }).count == 1,
+                    AccessibilityProbe.raise(process: focus.process, matching: target.bounds)
+                else { throw unavailable }
+            }
+        }
+        try Task.checkCancellation()
+        if SystemView.foreground?.processIdentifier != focus.process {
+            guard application.activate(options: []) else { throw unavailable }
+            try await Applications.waitForFront(application)
+        }
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            let front = SystemView.current().0
+            guard !front.secure, front.process == focus.process else { throw unavailable }
+            if front.sameWindow(as: focus), witness?.isFront() != false { return }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        throw unavailable
+    }
+}
+
+extension MacSurface: ShortRangeChecking {
+    public func confirmsShortRange(_ literal: String, in focus: Focus) -> Bool {
+        checksShortRanges && AccessibilityProbe.matchesShortRange(literal, expected: focus)
+    }
+    public func seesDifferentPrint(in scene: Snapshot, reported: WordBox) async throws -> Bool {
+        try await TextVision.printConflict(scene, reported: reported)
+    }
+    public func prepareForShortDraft() { TextVision.prepareForShortDraft() }
+    public func readShortDraft(in scene: Snapshot, units: Int) async throws -> [WordBox] {
+        try await TextVision.inspectEditor(in: scene, verifiedUTF16: units, brief: true)
+    }
+    public func rereadDecoratedEditor(in scene: Snapshot, verifiedUTF16 length: Int) async throws -> [WordBox] {
+        return try await TextVision.inspectEditor(in: scene, verifiedUTF16: length, trailingSymbol: true)
+    }
+    public func rereadEditor(in scene: Snapshot, verifiedUTF16 length: Int) async throws -> [WordBox] {
+        try await TextVision.inspectEditor(in: scene, verifiedUTF16: length)
+    }
+    public func insertionAtEnd(ofUTF16 count: Int, in focus: Focus) -> Bool {
+        guard focus.process != SystemView.thisPID,
+            SystemView.foreground?.processIdentifier == focus.process,
+            AccessibilityProbe.insertionAtEnd(ofUTF16: count, expected: focus)
+        else { return false }
+        let (now, _) = SystemView.current()
+        return !now.secure && now.sameWindow(as: focus) && now.field == focus.field
+    }
+}

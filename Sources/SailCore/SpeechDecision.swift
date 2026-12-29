@@ -1,0 +1,407 @@
+import Foundation
+
+/// A spelling has one owner. Its positive assessment may permit a preview,
+/// an addressed opening or a normal handoff. None of these approve a step.
+struct SpeechDecision {
+    struct Key: Equatable {
+        let turn: Int
+        let revision: Int
+    }
+    struct Progress: Equatable {
+        let task: UUID?
+        let step: Int
+    }
+    enum Relation: Equatable { case request, continuation, answer }
+
+    /// A delegation supplies a routing choice, never the payload. Derive
+    /// the permitted span from the microphone revision held by this Mac.
+    enum SpokenStart: Equatable {
+        case whole
+        case focus
+        case opening(String)
+    }
+
+    struct Context {
+        var task: UUID?
+        var step = 0
+        var phase = TravelPhase.ready
+        var automatic = true
+        var reviewing = false
+
+        var permitsEarlyWork: Bool {
+            automatic && !reviewing && ![.approval, .guiding, .question, .paused, .performing].contains(phase)
+        }
+
+        func stillOwns(_ earlier: Context) -> Bool {
+            task == earlier.task && step >= earlier.step && permitsEarlyWork && earlier.permitsEarlyWork
+        }
+    }
+
+    struct Source {
+        let id: Key
+        var token: String
+        let context: Context
+        let extending: Bool
+        var punctuated = false
+        var sentenceEnd = false
+    }
+
+    /// Inspected once for a scored spelling. In particular, the wait timer
+    /// cannot make a partial command complete or a hidden edit reversible.
+    struct Reading {
+        enum Scope { case reversible, ordinary, explicit }
+        let meaning: SpeechAct
+        let needsObject: Bool
+        let scope: Scope
+        let sensitive: Bool
+        let preamble: Bool
+        let answer: Bool
+        let continuation: Bool
+        let closedClause: Bool
+        private let hasRequest: Bool
+        private let short: Bool
+
+        init(_ text: String, context: Context) {
+            meaning = SpeechAct(text)
+            closedClause = text.trimmed.last.map { "。！!".contains($0) } == true
+            let key = text.normalized.trimmingCharacters(in: SpeechLexicon.edge)
+            short = Self.isShortAnswer(key)
+            answer = context.phase == .question && short
+            continuation = SpeechLexicon.link.begins(key) || key.hasPrefix("继续") ||
+                key.hasPrefix("刚才") || meaning == .correction
+            needsObject = !answer && (meaning == .unfinished || SpokenContinuation.needsObject(text))
+            preamble = !answer && SpokenContinuation.preamble(text)
+            sensitive = Boundary.sensitive(text)
+            // A named document or a location can be useful context for the
+            // next burst. A clock tick cannot supply its missing predicate.
+            hasRequest = answer || SpeechLexicon.command.begins(key) ||
+                key.hasAny(["帮我", "请你", "找出", "找到", "对比", "比较", "查看", "检查", "读屏",
+                            "圈出", "标出", "指出", "滚动", "打开", "搜索", "查找", "筛选", "点击", "定位",
+                            "多少", "哪一个", "在哪", "是什么"])
+            if meaning == .control(.dismiss) || meaning == .control(.recall) {
+                scope = .reversible
+            } else if sensitive || !meaning.previewable || LiveRevision.literal(text) ||
+                        key.hasAny(["撤销", "重做", "回车", "按下", "剪切", "关闭窗口", "保存", "拖动", "下载"]) {
+                scope = .explicit
+            } else if SpokenContinuation.opensSearchField(text) || LiveCommand.navigation(text) != nil ||
+                        key.hasAny(["查看", "查找", "比较", "看看", "读屏", "圈出", "标出", "滚动", "指出"]) ||
+                        LiveOpening.namedDestination(text) != nil {
+                scope = .reversible
+            } else {
+                scope = .ordinary
+            }
+        }
+
+        static func isShortAnswer(_ key: String) -> Bool {
+            ["是", "是的", "对", "对的", "不是", "不对"].contains(key)
+        }
+
+        // A delayed classifier or a direct tool handoff must answer the
+        // question that was visible when speech began, and only that one.
+        func belongs(to context:Context, since spoken:Context) -> Bool {
+            if continuation, spoken.task != nil, spoken.task != context.task || context.step < spoken.step {
+                return false
+            }
+            guard short, answer || spoken.phase == .question else { return true }
+            return answer && spoken.phase == .question && context.phase == .question &&
+                spoken.task == context.task && spoken.step == context.step
+        }
+
+        var forbidden: Bool {
+            if answer { return false }
+            switch meaning {
+            case .control(.approve), .control(.next), .control(.stop), .control(.pause), .control(.decline),
+                 .refusal, .mention, .interruption: return true
+            default: return false
+            }
+        }
+
+        var canRevisit: Bool {
+            !forbidden && !preamble && !needsObject && scope != .explicit && (scope == .reversible || hasRequest)
+        }
+    }
+
+    /// Preserve the established audience floor. The lower action threshold
+    /// is for a clear first move. Sensitive edits and unsteady hypotheses
+    /// require equally strong evidence for both answers.
+    private static let audienceFloor = 0.60
+    private static let openingFloor = 0.30
+    static func directed(_ signal: LiveDecision.Speech) -> Bool {
+        signal.stage != .background && signal.scores.addressed >= audienceFloor
+    }
+    // A speech stage is a commitment about this spelling. Its two scores
+    // are independent evidence, not values that can compensate each other.
+    // The old effort-only hint made no claim about utterance completeness.
+    private func corroborated(_ signal: LiveDecision.Speech, _ reading: Reading, _ source: Source,
+                              paused: Bool = false) -> Bool {
+        guard signal.vocabulary == .current else { return true }
+        let score = signal.scores.actionable
+        guard score >= Self.openingFloor else { return false }
+        if score >= Self.audienceFloor || reading.answer { return true }
+        guard reading.canRevisit, source.context.task == context.task, source.context.step == context.step else {
+            return false
+        }
+        // A self-contained reversible opening may proceed immediately.
+        // An uncertain continuation or a request to plan needs closure of
+        // its own clause, not simply another model handoff or a timer tick.
+        if !source.extending, !reading.continuation, !unstable, !signal.planFirst, reading.scope == .reversible {
+            return true
+        }
+        return paused || source.sentenceEnd || reading.closedClause
+    }
+
+    private func assessment(_ signal: LiveDecision.Speech, _ reading: Reading, source: Source) -> Outcome {
+        guard reading.belongs(to: context, since: source.context), !reading.forbidden,
+              !(signal.legacyWait && reading.sensitive) else { return .decline }
+        if signal.stage == .unfinished { return .collect }
+        if source.extending, let owner = source.context.task,
+           context.task != owner || context.step < source.context.step { return .decline }
+        if reading.needsObject || reading.preamble { return .prepare }
+        // A later receipt can change what a pronoun refers to. A weak
+        // continuation may not move a target from one step to another.
+        if reading.continuation || source.extending, source.context.task != nil,
+           source.context.step != context.step,
+           signal.scores.actionable < Self.audienceFloor { return .decline }
+        let sufficient: Bool
+        switch reading.scope {
+        case _ where reading.answer:
+            // The exact pending question supplies the missing subject.
+            sufficient = signal.scores.actionable >= Self.openingFloor
+        case .reversible:
+            sufficient = signal.scores.actionable >= Self.openingFloor
+        case .explicit:
+            guard source.context.task == context.task else { return .decline }
+            sufficient = signal.scores.actionable >= Self.audienceFloor
+        case .ordinary:
+            let settled = source.punctuated || !unstable
+            let sameGoal = source.context.task == context.task && source.context.step <= context.step
+            let clear = settled && sameGoal && reading.canRevisit
+            sufficient = signal.scores.actionable >= (clear ? Self.openingFloor : Self.audienceFloor)
+        }
+        guard sufficient, corroborated(signal,reading,source) else { return .prepare }
+        return .admit(plan:signal.planFirst)
+    }
+
+    enum Event {
+        case context(Context)
+        case spelling(Key, String, extending: Bool = false)
+        case punctuation(String, sentenceEnd: Bool = false)
+        case interruption
+        case verdict(LiveDecision.Speech?, String)
+        case delegation(String, plan: Bool)
+        case look(paused: Bool)
+        case clear
+    }
+
+    enum Outcome {
+        case none, decline, collect, prepare, admit(plan: Bool)
+    }
+
+    private enum State {
+        case empty
+        case pending(Source)
+        // Only an older, independently scored step can still be accepted.
+        // A timer, delegation or duplicate verdict cannot release this tail.
+        case collecting(Source)
+        case directed(Source, LiveDecision.Speech, Reading)
+    }
+    private var state = State.empty
+    private var context = Context()
+    private var lastTurn = 0
+    // One bit per recent turn. Do not record speech, screen contents, model
+    // output or a speaker identity. New clean turns age old mistakes out.
+    private var revisions: UInt8 = 0
+    private var unstable: Bool { revisions.nonzeroBitCount >= 2 }
+
+    private var source: Source? {
+        switch state {
+        case .empty, .collecting: return nil
+        case .pending(let source), .directed(let source, _, _): return source
+        }
+    }
+    func isAnswer(_ raw: String) -> Bool {
+        context.phase == .question &&
+            Reading.isShortAnswer(raw.normalized.trimmingCharacters(in: SpeechLexicon.edge))
+    }
+
+    var id: Key? { source?.id }
+    var progress: Progress { Progress(task:context.task,step:context.step) }
+
+    /// A delegation has no transcript identifier. Require a usable subject
+    /// and the task that heard it. An ordinary keyed score can still arrive
+    /// later for an edit, an unclear fragment, or a just-revised argument.
+    func handoffRelation(_ words: String, extending: Bool) -> Relation? {
+        guard let source, source.context.task == context.task else { return nil }
+        let reading: Reading
+        if case .directed(_, let signal, let known) = state {
+            guard corroborated(signal,known,source) else { return nil }
+            reading = known
+        } else { reading = Reading(words,context:context) }
+        guard reading.belongs(to:context,since:source.context), !reading.forbidden,
+              !reading.preamble else { return nil }
+        if reading.answer { return .answer }
+        guard reading.canRevisit || spokenStart(words) != nil else { return nil }
+        if extending || source.extending || reading.continuation {
+            guard source.context.step == context.step else { return nil }
+            return .continuation
+        }
+        return .request
+    }
+
+    /// Only the unscored revision can race its keyed verdict. A prior
+    /// refusal, uncertain score or unfinished result retains its meaning.
+    func spokenStart(_ text: String) -> SpokenStart? {
+        guard case .pending(let source) = state, context.stillOwns(source.context),
+              source.context.step == context.step, !text.trimmed.isEmpty,
+              !text.hasAny(["假设", "如果", "例如", "比如", "？", "?"]),
+              !LiveRevision.literal(text), !Boundary.sensitive(text) else { return nil }
+        let reading = Reading(text,context:context)
+        guard reading.meaning == .request, !reading.answer, !reading.preamble,
+              stable(source,reading,paused:false) else { return nil }
+        if SpokenContinuation.opensSearchField(text) { return .focus }
+        if let first = LiveRevision.firstBeforeFragment(text) {
+            guard canClaimPrefix(first,reversibleOnly:true) else { return nil }
+            return .opening(first)
+        }
+        guard reading.canRevisit else { return nil }
+        return .whole
+    }
+    var waiting: String? {
+        if case .pending(let source) = state { return source.token }
+        return nil
+    }
+    var assessed: Bool {
+        assessedPlan != nil
+    }
+    var assessedPlan: Bool? {
+        if case .directed(_,let signal,_) = state { return signal.planFirst }
+        return nil
+    }
+    var needsObject: Bool {
+        if case .directed(_, _, let reading) = state { return reading.needsObject }
+        return false
+    }
+
+    private func stable(_ source: Source, _ reading: Reading, paused: Bool) -> Bool {
+        context.stillOwns(source.context) &&
+            (!(reading.continuation || source.extending) || context.step == source.context.step) &&
+            (paused || source.punctuated || !unstable || reading.scope == .reversible)
+    }
+
+    var canOfferOpening: Bool {
+        guard case .directed(let source, let signal, let reading) = state,
+              signal.vocabulary == .legacy || !signal.planFirst, corroborated(signal,reading,source),
+              stable(source, reading, paused: false), !reading.forbidden, !reading.preamble,
+              reading.scope != .explicit else { return false }
+        return reading.canRevisit || reading.scope == .reversible
+    }
+
+    var canReviewEarly: Bool {
+        guard case .directed(let source, let signal, let reading) = state,
+              signal.vocabulary == .legacy || !signal.planFirst, corroborated(signal,reading,source) else { return false }
+        return reading.scope == .reversible && reading.canRevisit && !unstable &&
+            stable(source,reading,paused:false)
+    }
+
+    // Shorten a planning-hint wait only after an actual direct assessment.
+    // A pending score, correction or explicit request to think keeps its window.
+    var hasDirectAssessment: Bool {
+        guard case .directed(_, let signal, _) = state else { return false }
+        return signal.stage == .ready && (revisions & 1) == 0
+    }
+
+    var waitingForScreen: Bool {
+        context.task != nil && context.automatic && !context.reviewing && id == nil &&
+            (context.phase == .waiting || context.phase == .planning)
+    }
+
+    var collecting: Bool {
+        if case .collecting = state { return true }
+        return false
+    }
+    /// An unfinished spelling has no executable key. It can still own
+    /// adjacent *audio* from the same speaker turn when packets arrive late.
+    var canJoinAudio: Bool {
+        guard case .collecting(let origin) = state else { return false }
+        // An action can finish while the speaker continues. Ownership
+        // follows that task, without making either action eligible early.
+        return context.task == origin.context.task && context.step >= origin.context.step &&
+            !context.reviewing && !origin.context.reviewing && context.automatic == origin.context.automatic &&
+            ![.paused, .approval, .guiding].contains(context.phase)
+    }
+
+    mutating func closeSpelling() {
+        if case .pending(let source) = state { state = .collecting(source) }
+    }
+
+    func canClaimPrefix(_ text: String, signal: LiveDecision.Speech? = nil, reversibleOnly: Bool = false) -> Bool {
+        let source: Source
+        switch state {
+        case .pending(let value), .collecting(let value): source = value
+        default: return false
+        }
+        let reading = Reading(text, context: context)
+        guard !reversibleOnly || reading.scope == .reversible else { return false }
+        if let signal {
+            guard case .admit = assessment(signal, reading, source: source) else { return false }
+        }
+        return reading.canRevisit && stable(source, reading, paused: false)
+    }
+
+    func canFinishSpelling(_ text: String) -> Bool {
+        guard case .pending(let source) = state, context.stillOwns(source.context) else { return false }
+        return Reading(text, context: context).canRevisit
+    }
+
+    @discardableResult
+    mutating func receive(_ event: Event) -> Outcome {
+        switch event {
+        case .context(let current):
+            context = current
+        case .spelling(let key, let token, let extending):
+            if key.turn != lastTurn {
+                revisions = (revisions << 1) & 0x0f
+                lastTurn = key.turn
+            }
+            state = .pending(Source(id:key,token:token,context:context,extending:extending))
+        case .punctuation(let token, let sentenceEnd):
+            guard var source else { return .none }
+            source.token = token
+            source.punctuated = true
+            source.sentenceEnd = source.sentenceEnd || sentenceEnd
+            if case .directed(_, let decision, let reading) = state {
+                state = .directed(source, decision, reading)
+            } else { state = .pending(source) }
+        case .interruption:
+            revisions |= 1
+        case .verdict(let signal, let text):
+            guard case .pending(let source) = state else { return .none }
+            guard let signal, Self.directed(signal), !text.trimmed.isEmpty else { return .decline }
+            let reading = Reading(text, context: context)
+            let result = assessment(signal, reading, source: source)
+            if case .collect = result { closeSpelling() }
+            if case .prepare = result { state = .directed(source, signal, reading) }
+            return result
+        case .delegation(let text, let plan):
+            guard let source, source.context.task == context.task else { return .none }
+            // A route choice has no replacement probability for a known
+            // weak, explicit action. Keep that spelling inert.
+            if case .directed(_, let signal, let known) = state {
+                guard known.canRevisit, corroborated(signal,known,source),
+                      signal.vocabulary == .legacy || !signal.planFirst || plan else { return .none }
+            }
+            let reading = Reading(text, context: context)
+            guard reading.belongs(to:context,since:source.context),
+                  !reading.forbidden, !reading.needsObject, !reading.preamble else { return .none }
+            return .admit(plan: plan)
+        case .look(let paused):
+            guard case .directed(let source, let signal, let reading) = state, reading.canRevisit,
+                  stable(source, reading, paused: paused),
+                  corroborated(signal,reading,source,paused:paused) else { return .none }
+            return .admit(plan: signal.planFirst && (paused || signal.vocabulary == .current))
+        case .clear:
+            state = .empty
+        }
+        return .none
+    }
+}

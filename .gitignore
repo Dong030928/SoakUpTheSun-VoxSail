@@ -1,0 +1,13 @@
+.build/
+.swiftpm/
+.cache/
+artifacts/
+dist/
+.DS_Store
+*.xcuserstate
+.env
+.env.*
+*.log
+RustCore/target/
+__pycache__/
+*.pyc

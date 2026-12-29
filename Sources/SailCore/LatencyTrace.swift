@@ -1,0 +1,161 @@
+import Foundation
+
+/// Only these fixed categories and numbers can enter the diagnostic channel.
+/// Keep this separate from transcripts, screenshots, model payloads and errors.
+public enum LatencyStage: String, Codable, Sendable, CaseIterable {
+    case callLink, callRecovery, deviceRecovery, callEnd
+    case callPreparation, callPermissions, callCredentials, microphoneStart
+    case liveOffer, liveAnswer, mediaPath, rtcRoute, rtcHandshake, rtcEvents, rtcSession
+    case turnStart, onsetToText, captureQueue, mediaQueue, audioBridge
+    case decision, decisionQueue, handoff, earlyHandoff, routing, turnLinked
+    case speechJoined, speechRenewed, lateSpeech, forecastReady, forecastJoined, forecastDeclined
+    case speechHold, speechResumed, speechPause
+    case handoffToPlan, handoffToCheck, handoffToAction, userWait, turnEnd
+    case requestQueue, requestBuild, requestStart, firstResponse, firstStep, requestEnd, fallback, retry, backup
+    case run, planning, observation, preflight, dispatch, settling, replayBlocked
+
+    public var belongsToCall: Bool {
+        switch self {
+        case .callLink, .callRecovery, .deviceRecovery, .callEnd, .callPreparation, .microphoneStart: true
+        case .callPermissions, .callCredentials: true
+        case .liveOffer, .liveAnswer, .mediaPath, .rtcRoute, .rtcHandshake, .rtcEvents, .rtcSession: true
+        default: false
+        }
+    }
+}
+
+public enum LatencyOutcome: String, Codable, Sendable {
+    case ok, started, cancelled, failed, timeout, blocked, unchanged, paused, skipped, superseded
+    case network, rejected, invalid, ignored, repeated, uncertain, unrecognized
+    case notRouted, incompleteSpeech, noSpeechDecision
+    case missingApp, missingWindow, covered, outside, unverified
+
+    public var needsAttention: Bool {
+        switch self {
+        case .failed, .timeout, .blocked, .unchanged, .network, .rejected, .invalid, .repeated,
+             .uncertain, .unrecognized, .notRouted, .incompleteSpeech, .noSpeechDecision,
+             .missingApp, .missingWindow, .covered, .outside, .unverified: return true
+        default: return false
+        }
+    }
+}
+
+public enum LatencyKind: String, Codable, Sendable {
+    case direct, assisted, native, webKit, http, socket, visual, text
+    case click, type, key, scroll, launch, drag, pointer, annotation, observe, wait, other
+    case clarification, approval, guidance
+}
+
+public enum LatencyRetention: Int, Sendable, Codable, CaseIterable {
+    case disabled = -1, session = 0, threeDays = 3
+    public var savesToDisk: Bool { rawValue > 0 }
+    func accepts(_ time: Date, at date: Date) -> Bool {
+        self != .disabled && (!savesToDisk || time >= date.addingTimeInterval(-86400 * Double(rawValue)))
+    }
+}
+
+public struct LatencySample: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let time: Date
+    public let stage: LatencyStage
+    public let outcome: LatencyOutcome
+    public let milliseconds: Int?
+    public let task: UUID?
+    public let turn: UUID?
+    public let request: UUID?
+    public let step: Int?
+    public let kind: LatencyKind?
+    public let status: Int?
+
+    init(_ stage: LatencyStage, _ milliseconds: Int? = nil, outcome: LatencyOutcome = .ok,
+         task: UUID? = nil, turn: UUID? = nil, request: UUID? = nil, step: Int? = nil,
+         kind: LatencyKind? = nil, status: Int? = nil, at time: Date = Date()) {
+        self.id = UUID()
+        self.time = Date(timeIntervalSince1970: (time.timeIntervalSince1970 * 1000).rounded(.down) / 1000)
+        self.stage = stage
+        self.outcome = outcome
+        self.milliseconds = milliseconds.flatMap { $0 >= 0 ? $0 : nil }
+        self.task = task
+        self.turn = turn
+        self.request = request
+        self.step = step.flatMap { $0 >= 0 ? $0 : nil }
+        self.kind = kind
+        self.status = status.flatMap { (100...599).contains($0) ? $0 : nil }
+    }
+
+    public static func export(_ samples: [Self]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        encoder.outputFormatting = [.sortedKeys]
+        var data = Data()
+        for sample in samples {
+            data.append(try encoder.encode(sample))
+            data.append(0x0a)
+        }
+        return data
+    }
+}
+
+/// Each row is one interval. Nested and concurrent intervals must not be summed.
+public struct LatencySummary: Identifiable, Sendable {
+    public let id: LatencyStage
+    public let median: Int
+    public let p95: Int
+    public let count: Int
+
+    public static func recent(_ samples: [LatencySample]) -> [Self] {
+        let stages: [LatencyStage] = [
+            .callLink, .onsetToText, .decision, .handoffToAction, .requestQueue, .firstResponse, .firstStep,
+            .preflight, .dispatch, .settling
+        ]
+        var buckets = [LatencyStage:[Int]]()
+        for row in samples.suffix(1000) where row.outcome == .ok {
+            if let ms = row.milliseconds { buckets[row.stage, default: []].append(ms) }
+        }
+        return stages.compactMap { key in
+            guard let values = buckets[key]?.sorted(), !values.isEmpty else { return nil }
+            let count = values.count
+            let lower = values[(count - 1) / 2]
+            let median = lower + (values[count / 2] - lower) / 2
+            return Self(id: key, median: median, p95: values[(count * 95 - 1) / 100], count: count)
+        }
+    }
+}
+
+extension LatencySample {
+    /// A speech segment can finish before its task becomes known. Only an
+    /// explicit correlation can attach earlier rows to the later task.
+    public static func forTask(_ task: UUID, in rows: [Self]) -> [Self] {
+        var turns = Set<UUID>(), requests = Set<UUID>()
+        for row in rows where row.task == task {
+            if let id = row.turn { turns.insert(id) }
+            if let id = row.request { requests.insert(id) }
+        }
+        return rows.filter { row in
+            if let owner = row.task { return owner == task }
+            return row.turn.map(turns.contains) == true || row.request.map(requests.contains) == true
+        }
+    }
+}
+
+/// The application attaches one destination for the current process. A preview,
+/// the command-line tools and a unit-test Navigator have no default file sink.
+@MainActor public enum LatencyTrace {
+    private static weak var destination: LatencyArchive?
+
+    public static func connect(_ archive: LatencyArchive?) { destination = archive }
+
+    public static func record(_ stage: LatencyStage, _ milliseconds: Int? = nil,
+                              outcome: LatencyOutcome = .ok, task: UUID? = nil, turn: UUID? = nil,
+                              request: UUID? = nil, step: Int? = nil, kind: LatencyKind? = nil,
+                              status: Int? = nil) {
+        guard let destination, destination.retention != .disabled else { return }
+        destination.append(LatencySample(stage, milliseconds, outcome: outcome, task: task,
+                                         turn: turn, request: request, step: step, kind: kind, status: status))
+    }
+
+    public nonisolated static func ms(since start: ContinuousClock.Instant) -> Int {
+        let span = start.duration(to: .now).components
+        return max(0, Int(span.seconds * 1000 + span.attoseconds / 1_000_000_000_000_000))
+    }
+}

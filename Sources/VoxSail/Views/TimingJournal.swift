@@ -1,0 +1,351 @@
+import AppKit
+import SailCore
+import SwiftUI
+
+/// No views in the normal command path observe the event stream.
+struct TimingJournal: View {
+    let studio: Studio
+    @ObservedObject var archive: LatencyArchive
+    @LocalState private var expanded = false
+    @LocalState private var filter: Scope = .all
+    @LocalState private var focus: UUID?
+    @LocalState private var limit = 12
+    @LocalState private var clearing = false
+    @LocalState private var pending: LatencyRetention?
+    @LocalState private var exportResult = ""
+    @LocalState private var exporting = false
+
+    private enum Scope: String, CaseIterable {
+        case all = "全部", exceptions = "需留意", speech = "语音", model = "模型", desktop = "操作"
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            if expanded {
+                VStack(alignment: .leading, spacing: 12) {
+                    retentionRow
+                    if !archive.warning.isEmpty { Text(archive.warning).foregroundStyle(Color.sunset) }
+                    if archive.loading { Text("正在读取诊断记录…").guideText() }
+                    if archive.retention != .disabled {
+                        details(archive.snapshot())
+                    } else {
+                        Text("已关闭时延诊断。").guideText()
+                    }
+                    if !exportResult.isEmpty { Text(exportResult).guideText() }
+                }.padding(.top, 14).padding(.leading, 6)
+            }
+        } label: {
+            HStack {
+                Label("时延诊断", systemImage: "waveform.path.ecg").font(.system(size: 14, weight: .medium))
+                Spacer()
+                Text(archive.retention.label + " · \(archive.count) 条").guideText(12)
+            }
+        }.padding(.horizontal, 18).padding(.vertical, 15).card(corner: 14)
+        .alert("清空时延诊断？", isPresented: $clearing) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) { archive.purge(); resetFilters() }
+        } message: {
+            Text("删除内存和本机文件中的时延明细。会话记录、用量和已导出的文件将保留。")
+        }
+        .alert("切换记录方式并清空现有诊断？", isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }
+        ), presenting: pending) { choice in
+            Button("取消", role: .cancel) { pending = nil }
+            Button("切换并清空", role: .destructive) { apply(choice) }
+        } message: { choice in Text("将清空当前诊断记录。之后采用「\(choice.label)」。") }
+    }
+
+    private var retentionRow: some View {
+        HStack(spacing: 12) {
+            Text("诊断仅记录时间、随机编号、步骤类型、耗时和状态。不会记录指令、画面、录音或密钥。")
+                .guideText(12).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Picker("保留时间", selection: Binding(
+                get: { archive.retention },
+                set: { choice in
+                    guard choice != archive.retention else { return }
+                    if archive.count > 0 || archive.loading || archive.retention.savesToDisk { pending = choice }
+                    else { apply(choice) }
+                }
+            )) {
+                ForEach(LatencyRetention.allCases, id: \.rawValue) { value in
+                    Text(value.label).tag(value)
+                }
+            }.labelsHidden().accessibilityLabel("诊断保留时间").frame(width: 180)
+        }
+    }
+
+    @ViewBuilder private func details(_ all: [LatencySample]) -> some View {
+        let scoped = focus.map { LatencySample.forTask($0, in: all) } ?? all
+        let visible = filter == .all ? scoped : scoped.filter(matches)
+        let stats = LatencySummary.recent(scoped)
+        if all.isEmpty {
+            Text("下一次说话或执行指令后，这里会显示各环节耗时。").guideText(12)
+        } else {
+            if !stats.isEmpty { summary(stats) }
+            HStack {
+                Picker("事件分类", selection: $filter) {
+                    ForEach(Scope.allCases, id: \.rawValue) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 340)
+                Spacer()
+                Button("导出明细") { save(visible) }
+                    .buttonStyle(PressStyle(.tinted, compact: true))
+                    .disabled(visible.isEmpty || exporting)
+                    .help("导出当前筛选范围内的全部明细，格式为 JSON Lines")
+                Button("清空") { clearing = true }.buttonStyle(PressStyle(.outline, compact: true))
+            }
+            if let focus {
+                Button("任务 \(focus.shortLabel) · 返回全部任务") { resetFilters() }
+                    .buttonStyle(.plain).foregroundStyle(Color.tide)
+            }
+            if visible.isEmpty {
+                Text("当前筛选下没有事件。").guideText()
+            }
+            ForEach(Array(visible.suffix(limit).reversed())) { row in
+                Divider()
+                entry(row)
+            }
+            if visible.count > limit {
+                Button("显示更早的记录") { limit += 24 }.buttonStyle(.plain).foregroundStyle(Color.tide)
+            }
+            Text("声音到首字为估算。交接到首动作含人工确认，模型首响含网络与服务处理。各阶段可能并行，耗时不可直接相加。")
+                .guideText(12).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func summary(_ stats: [LatencySummary]) -> some View {
+        DisclosureGroup("最近 1,000 条事件中的成功耗时") {
+            Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
+                GridRow {
+                    Text("阶段")
+                    Text("样本")
+                    Text("中位数")
+                    Text("P95")
+                }.foregroundStyle(Color.subtle)
+                ForEach(stats) { item in
+                    GridRow {
+                        Text(item.id.label)
+                        Text("\(item.count)")
+                        Text("\(item.median) ms")
+                        Text("\(item.p95) ms")
+                    }
+                }
+            }.monospacedDigit().padding(.top, 7)
+        }.font(.system(size: 12.5))
+    }
+
+    private func entry(_ row: LatencySample) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
+                Text(row.time, format: .dateTime.month().day().hour().minute().second().secondFraction(.fractional(3)))
+                    .monospacedDigit().foregroundStyle(Color.subtle)
+                Text(row.stage.label).fontWeight(.medium)
+                if let kind = row.kind { Text(kind.label(for:row.stage)).foregroundStyle(Color.subtle) }
+                Spacer()
+                Text(row.outcome.label).foregroundStyle(row.outcome.needsAttention ? Color.sunset : Color.bodyInk)
+                if let ms = row.milliseconds { Text("\(ms) ms").monospacedDigit().fontWeight(.medium) }
+            }
+            HStack(spacing: 12) {
+                if let task = row.task {
+                    Button("任务 \(task.shortLabel)") { focus = task; filter = .all; limit = 24 }
+                        .buttonStyle(.plain).foregroundStyle(Color.tide).help("只看此任务及关联语音")
+                }
+                if let id = row.turn, row.request == nil { Text("语音 \(id.shortLabel)") }
+                if let id = row.request {
+                    Text((row.stage.belongsToCall ? "通话 " : "请求 ") + id.shortLabel)
+                }
+                if let step = row.step, step > 0 { Text("步骤 \(step)") }
+                if let code = row.status { Text("HTTP \(code)") }
+            }.font(.system(size: 11.5)).foregroundStyle(Color.subtle)
+        }.font(.system(size: 12.5)).textSelection(.enabled)
+    }
+
+    private func matches(_ row: LatencySample) -> Bool {
+        if filter == .exceptions {
+            return row.outcome.needsAttention || [.fallback, .retry, .backup, .callRecovery, .deviceRecovery].contains(row.stage)
+        }
+        switch row.stage {
+        case .requestQueue, .requestBuild, .requestStart, .firstResponse, .firstStep, .requestEnd,
+             .fallback, .retry, .backup: return filter == .model
+        case .run, .planning, .observation, .preflight, .dispatch, .settling, .replayBlocked: return filter == .desktop
+        default: return filter == .speech
+        }
+    }
+
+    private func apply(_ choice: LatencyRetention) {
+        studio.preferences.diagnosticRetention = choice
+        pending = nil
+        resetFilters()
+    }
+
+    private func resetFilters() {
+        focus = nil
+        limit = 12
+        filter = .all
+        exportResult = ""
+    }
+
+    private func save(_ records: [LatencySample]) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "VoxSail-timing.jsonl"
+        panel.title = "导出当前筛选下的 \(records.count) 条时延记录"
+        exporting = true
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { exporting = false; return }
+            Task { @MainActor in
+                defer { exporting = false }
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try LatencySample.export(records).write(to: url, options: .atomic)
+                    }.value
+                    exportResult = "已导出 \(records.count) 条记录。导出的副本由你保管，不会自动清理。"
+                } catch { exportResult = "导出失败，请换一个可写的位置。" }
+            }
+        }
+    }
+}
+
+private extension UUID {
+    var shortLabel: String { String(uuidString.prefix(8)) }
+}
+
+private extension LatencyRetention {
+    var label: String {
+        switch self {
+        case .disabled: "关闭"
+        case .session: "仅本次运行"
+        case .threeDays: "本机 3 天 · 5 MB"
+        }
+    }
+}
+
+private extension LatencyStage {
+    var label: String {
+        switch self {
+        case .callLink: "准备及连接通话"
+        case .callPreparation: "检查权限、设备和接口配置"
+        case .callPermissions: "检查权限和输入设备"
+        case .callCredentials: "读取通话凭据"
+        case .microphoneStart: "通话就绪后启动麦克风"
+        case .mediaPath: "媒体传输方式"
+        case .liveOffer: "准备本机媒体通道"
+        case .liveAnswer: "等待实时服务应答"
+        case .rtcRoute: "选择媒体线路（ICE）"
+        case .rtcHandshake: "建立加密连接（DTLS）"
+        case .rtcEvents: "打开事件通道"
+        case .rtcSession: "等待会话开始信号"
+        case .callRecovery: "恢复实时连接"
+        case .deviceRecovery: "恢复麦克风"
+        case .callEnd: "通话全程（含准备）"
+        case .turnStart: "语音轮次开始"
+        case .onsetToText: "声音到首字（估算）"
+        case .captureQueue: "采集排队峰值"
+        case .mediaQueue: "媒体缓冲峰值"
+        case .audioBridge: "本机音频提交"
+        case .decision: "双工判断"
+        case .decisionQueue: "其中判断排队"
+        case .handoff: "静音到交接"
+        case .earlyHandoff: "提前交接"
+        case .routing: "任务关联"
+        case .turnLinked: "语音已关联任务"
+        case .speechJoined: "语音并入进行中的指令"
+        case .speechHold: "等待后续语音，保留任务进度"
+        case .speechResumed: "新要求已接上原任务"
+        case .speechPause: "已确认语音暂停"
+        case .speechRenewed: "动作下发后再次发声"
+        case .lateSpeech: "迟到的语音已归入原任务"
+        case .forecastReady: "取用提前规划结果"
+        case .forecastJoined: "接续提前规划的等待时间"
+        case .forecastDeclined: "未采用提前规划"
+        case .handoffToPlan: "交接到规划"
+        case .handoffToCheck: "交接到核对"
+        case .handoffToAction: "交接到首动作"
+        case .userWait: "等待用户"
+        case .turnEnd: "语音轮次收尾"
+        case .requestQueue: "请求排队"
+        case .requestBuild: "准备请求"
+        case .requestStart: "请求发出"
+        case .firstResponse: "模型首响"
+        case .firstStep: "首个可用步骤"
+        case .requestEnd: "请求全程"
+        case .fallback: "切换传输方式"
+        case .retry: "重试请求"
+        case .backup: "启用备用请求"
+        case .run: "任务"
+        case .planning: "规划"
+        case .observation: "获取画面"
+        case .preflight: "动作前核对"
+        case .dispatch: "下发动作"
+        case .settling: "等待画面稳定"
+        case .replayBlocked: "防重复拦截"
+        }
+    }
+}
+
+private extension LatencyKind {
+    func label(for stage: LatencyStage) -> String {
+        if (stage == .decision || stage == .decisionQueue), self == .native || self == .assisted {
+            return VoiceLog.Decision.routeLabel(viaTranscript:self == .assisted)
+        }
+        return label
+    }
+
+    var label: String {
+        switch self {
+        case .direct: "直接关联"
+        case .assisted: "辅助"
+        case .native: "原生"
+        case .webKit: "WebKit"
+        case .http: "HTTP"
+        case .socket: "WebSocket"
+        case .visual: "视觉"
+        case .text: "文字"
+        case .click: "点击"
+        case .type: "输入"
+        case .key: "按键"
+        case .scroll: "滚动"
+        case .launch: "打开应用"
+        case .drag: "拖动"
+        case .pointer: "指针"
+        case .annotation: "标注"
+        case .observe: "观察"
+        case .wait: "等待"
+        case .clarification: "补充信息"
+        case .approval: "操作确认"
+        case .guidance: "等候用户操作"
+        case .other: "其他"
+        }
+    }
+}
+
+private extension LatencyOutcome {
+    var label: String {
+        switch self {
+        case .ok: "完成"
+        case .started: "开始"
+        case .cancelled: "已取消"
+        case .failed: "失败"
+        case .timeout: "超时"
+        case .blocked: "已拦截"
+        case .unchanged: "无变化"
+        case .paused: "暂停"
+        case .skipped: "跳过"
+        case .superseded: "已更新"
+        case .network: "网络异常"
+        case .rejected: "请求被拒"
+        case .invalid: "数据无效"
+        case .ignored: "已忽略"
+        case .repeated: "重复"
+        case .uncertain: "待核实"
+        case .unrecognized: "缺少识别或交接记录"
+        case .notRouted: "已判定，未交接"
+        case .incompleteSpeech: "首步尚不明确"
+        case .noSpeechDecision: "已有听写，未收到判定"
+        case .missingApp: "应用未找到"
+        case .missingWindow: "已离开前台窗口"
+        case .covered: "目标被遮挡"
+        case .outside: "目标在窗口外"
+        case .unverified: "落点无法核实"
+        }
+    }
+}

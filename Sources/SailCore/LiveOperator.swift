@@ -1,0 +1,1025 @@
+import Foundation
+
+/// Correlate a decision with exactly one microphone revision. No model-generated
+/// text, delegation or output caption can supply the words for a desktop task.
+public struct LiveOperator {
+    public enum Effect: Equatable {
+        case none, ready, stop
+        case warning(String)
+        case words(Int, String)
+        case caption(String)
+        case declined(Int)
+        case prepare(Int, String)
+        case admit(Int, Int, String, Bool)
+        case delegation(String)
+        case awaitHandoff(String)
+        case observe(planFirst: Bool)
+    }
+    public static let advisor = "gpt-6-luna"
+    public static let handoffWait: Duration = .milliseconds(500)
+    static var decisionDelegation: [String: Any] {
+        let route = LiveDecision.Question.target.definition
+        return ["type": "decisions", "decisions": ["model": advisor, "questions": [route]] as [String: Any]]
+    }
+    static func trigger(planning: Bool) -> [String: Any] {
+        let keys: [LiveDecision.Question] = planning ? [.userRequest, .firstStep, .stage] : [.userRequest, .firstStep]
+        return LiveDecision.trigger(keys.map(\.definition))
+    }
+    private struct Event: Decodable {
+        struct Session: Decodable {
+            let id: String
+            let store: Bool?
+        }
+        struct Delegation: Decodable {
+            let id: String
+            let target: String
+        }
+        let type: String
+        let session: Session?
+        let event_id: String?
+        let delta: String?
+        let start_ms: Int?
+        let end_ms: Int?
+        let delegation: Delegation?
+    }
+    private struct Packet: Decodable {
+        let envelope: Event
+        let decision: LiveDecision?
+
+        init(from decoder: Decoder) throws {
+            let envelope = try Event(from: decoder)
+            self.envelope = envelope
+            // A malformed decision is not a broken media channel.
+            decision = envelope.type == "decision.event" ? (try? LiveDecision(from: decoder)) : nil
+        }
+    }
+
+    private typealias SpeechKey = SpeechDecision.Key
+    private var speech = SpeechDecision()
+
+    /// Facts supplied by the local conversation. They cannot come from a
+    /// caption, remote decision, screen image or another task's transcript.
+    package mutating func updateSpeechContext(task: UUID?, step: Int, phase: TravelPhase,
+                                             automatic: Bool, reviewing: Bool) {
+        let previous = speech.progress
+        speech.receive(.context(.init(task: task, step: step, phase: phase,
+                                      automatic: automatic, reviewing: reviewing)))
+        if let anchor = pending?.anchor, (anchor.owner != speech.progress || !automatic || reviewing) {
+            cancelHandoff()
+        } else if previous.task != task || (previous.step != step && pending?.relation != .request) {
+            cancelHandoff()
+        }
+        if previous != speech.progress || !automatic || reviewing { splitLink = nil }
+    }
+
+    private struct VoiceAnchor {
+        let owner: SpeechDecision.Progress
+        let heard: ContinuousClock.Instant
+        let revision: Int
+        let span: SpeechDecision.SpokenStart
+        let words: String
+
+        // A later syllable can close a boundary, but cannot add a new
+        // object to a command that was already sent for classification.
+        enum Extension {
+            case partialLink
+            case independent(String)
+        }
+        func continuation(in current: String) -> Extension? {
+            let expected: String
+            switch span {
+            case .focus: return nil
+            case .whole:
+                if LiveRevision.waitingForLink(after:words,in:current) { return .partialLink }
+                expected = words.trimmed.trimmingCharacters(in: SpeechLexicon.edge).trimmed
+            case .opening(let first): expected = first
+            }
+            guard let head = LiveRevision.separatedStep(in:current),
+                  head.utf8.elementsEqual(expected.utf8) else { return nil }
+            return .independent(head)
+        }
+    }
+    private struct Pending {
+        let id: String
+        // Each notification has its own reply id, but notifications for
+        // the same revision share one timer and one execution receipt.
+        var unanswered: [String:ContinuousClock.Instant]
+        let deadline: ContinuousClock.Instant
+        let transcript: SpeechKey?
+        let relation: SpeechDecision.Relation?
+        let speechExpiry: ContinuousClock.Instant?
+        let anchor: VoiceAnchor?
+    }
+    private var pending: Pending?
+    private var displaced: Pending?
+    private var visualPace = HandoffPace()
+    private var speechPace = HandoffPace()
+    public var handoffDeadline: ContinuousClock.Instant? { pending?.deadline }
+    // Non-nil only on the event that won this microphone revision. Keep
+    // transcript binding separate from which mechanism made the decision.
+    package private(set) var activeDecisionAt: ContinuousClock.Instant?
+    private var focusRevision: SpeechKey?
+
+    /// Replacing a different subject resolves its previous wait. Repeated
+    /// notifications for the same voice revision never replace one another.
+    public mutating func displacedHandoff(allowSpeech:Bool) -> Effect {
+        guard let old = displaced else { return .none }
+        displaced = nil
+        return fallback(for: old, allowSpeech: allowSpeech)
+    }
+
+    public static func enoughForQuick(_ phrase:String, withMarks:Bool) -> Bool {
+        var left = withMarks ? 2 : 3
+        for c in phrase where c.isLetter || c.isNumber {
+            left -= 1
+            if left == 0 { return true }
+        }
+        return false
+    }
+
+    // An incomplete verb can arm a local opening, but cannot yet supply
+    // an object to a paid text or visual forecast.
+    package static func canPreview(_ phrase: String) -> Bool {
+        !SpokenContinuation.preamble(phrase) && !SpokenContinuation.needsObject(phrase)
+    }
+
+    /// Look at the current spelling while its own verdict is in flight.
+    /// This channel can only open an inert forecast. It cannot authorize
+    /// the next clause or revive a rejected spelling.
+    public func draftForLook(_ number:Int) -> String? {
+        guard number == turn, ready, !closed, addressedDraft, latest != nil,
+              leadingContext.isEmpty, Self.canPreview(words), !LiveRevision.literal(words),
+              !LocalIntent.isAsideOrRefusal(words), !Boundary.sensitive(words),
+              !ConversationCue.hasReplacement(words), !words.trimmed.isEmpty else { return nil }
+        return words
+    }
+    private var lastInput: ContinuousClock.Instant?
+    private var heardAt: SpeechDecision.Progress?
+    private var observedPause: SpeechKey?
+    private var previewed: SpeechKey?
+    private var cadence = SpeechCadence()
+    package var rechecks: SpeechRechecks {
+        cadence.rechecks(terminal: words.last.map { "。！!".contains($0) } == true)
+    }
+
+    /// A shorter look is reserved for a single, already directed, reversible
+    /// clause. Unjudged text and corrections keep the normal safety window.
+    package var canReviewEarly: Bool {
+        guard ready, !closed, !quiet, speech.canReviewEarly, !LiveRevision.hasFollowup(words) else { return false }
+        let request = words.normalized
+        guard !request.hasAny(["点击", "点按", "打开", "切换", "关闭", "执行", "发送", "取消", "提交", "删除"]) else { return false }
+        return request.captures(#"(?:请你?|麻烦你?|帮我|先|再|现在|[,，]){0,5}(?:比较|查看|读屏|圈出|指出|标出|查找)[^，,；;。！!]*[。！!]+"#) != nil
+    }
+    private let decisions: Bool
+    // A negotiated connection starts with its own vocabulary. A compatible
+    // reader may infer it once, only from a correlated, complete decision.
+    private var vocabulary: LiveDecision.Vocabulary?
+    private let id: String
+    private var seen = Set<String>()
+    // A comma or full stop can arrive ahead of the verdict for the
+    // preceding word. Only equivalent spellings can share a decision.
+    private var equivalentIDs = Set<String>()
+    // Some Live peers omit source IDs. Never attach a free-floating
+    // decision when another verdict (even on an older turn) could own it.
+    private var unanswered = [String:ContinuousClock.Instant]()
+    private var overflow:ContinuousClock.Instant?
+    // Keep offsets into the live spelling, not a full growing string per
+    // syllable. Non-append revisions retire all offsets from the old text.
+    private var versions = [String:(length:Int,revision:Int,owner:SpeechDecision.Progress,heard:ContinuousClock.Instant)]()
+    private var nextTrim: ContinuousClock.Instant?
+    private var prefixDecision: (words: String, revision: Int, plan: Bool, heard: ContinuousClock.Instant)?
+    // Retain at most one already scored clause across a split conjunction.
+    // The request may move on while the rest of the word is in flight.
+    private struct SplitLink {
+        let head: String
+        let revision: Int
+        let owner: SpeechDecision.Progress
+        let decision: LiveDecision.Speech?
+        let plan: Bool
+        let heard: ContinuousClock.Instant
+    }
+    private var splitLink: SplitLink?
+    public var scoredOpening: String? { prefixDecision?.words }
+    public var scoredEffort: Bool { prefixDecision?.plan ?? false }
+    public var scoredRevision: Int { prefixDecision?.revision ?? 0 }
+    package var scoredAt: ContinuousClock.Instant? { prefixDecision?.heard }
+    public var awaitingVerdict: Bool { speech.id != nil }
+    package var collectingFragment: Bool { speech.collecting }
+    package var hasAssessment: Bool { speech.assessed || prefixDecision != nil || focusRevision != nil }
+    public static let speechLimit = 8000
+    public static let chatterLifetime = Duration.seconds(8)
+
+    private mutating func trimUnknown(_ now:ContinuousClock.Instant) {
+        if let overflow, overflow.duration(to:now) >= Self.chatterLifetime { self.overflow = nil }
+        guard let limit = nextTrim, now >= limit else { return }
+        var deadline: ContinuousClock.Instant?
+        for (id,received) in unanswered {
+            let until = received.advanced(by:Self.chatterLifetime)
+            if until <= now {
+                unanswered[id] = nil
+                versions[id] = nil
+                equivalentIDs.remove(id)
+            } else {
+                deadline = min(deadline ?? until,until)
+            }
+        }
+        nextTrim = deadline
+    }
+
+    private mutating func track(_ token:String, now:ContinuousClock.Instant, suppressed: Bool = false) {
+        trimUnknown(now)
+        if unanswered.count >= 256 {
+            overflow = now
+            unanswered.removeAll()
+            versions.removeAll()
+            equivalentIDs.removeAll()
+            nextTrim = nil
+        }
+        if nextTrim == nil { nextTrim = now.advanced(by:Self.chatterLifetime) }
+        unanswered[token] = now
+        if !suppressed { versions[token] = (words.utf8.count, revision, speech.progress, now) }
+    }
+
+    private mutating func source(for verdict:LiveDecision, now:ContinuousClock.Instant) -> String? {
+        if let kind = verdict.source_event_type, kind != LiveDecision.transcript { return nil }
+        if let token = verdict.source_event_id {
+            guard !token.isEmpty else { return nil }
+            if token != latest { trimUnknown(now) }
+            unanswered.removeValue(forKey:token)
+            return token
+        }
+        trimUnknown(now)
+        guard overflow == nil, let latest, unanswered[latest] != nil,
+              unanswered.keys.allSatisfy({ $0 == latest || equivalentIDs.contains($0) })
+        else { return nil }
+        unanswered.removeAll()
+        return latest
+    }
+
+    // A late verdict owns just its intact first clause. The new
+    // decision remains outstanding, even while that clause is running.
+    public mutating func takeScoredOpening(for number:Int, words text:String) -> Bool {
+        guard ready, !closed, turn == number, let prefix = scoredOpening, prefix == text,
+              admittedPrefix == nil, latest != nil || speech.collecting, words.hasPrefix(prefix),
+              speech.canClaimPrefix(prefix) else { return false }
+        prefixDecision = nil
+        splitLink = nil
+        committed = prefix
+        admittedPrefix = prefix
+        return true
+    }
+    private var latest: String? { speech.waiting }
+    public private(set) var addressedDraft = false
+    public private(set) var scores: VoiceLog.Scores?
+    private var end: Int?
+    private var lastTimedEnd: Int?
+    private var turn = 0, revision = 0
+    // Source media time only. Never substitute arrival or a later syllable.
+    package private(set) var turnStartMS: Int?
+    package private(set) var turnOnset: TimeInterval?
+    private var quiet = true
+    static func handbackPause(stopping: Bool) -> Duration {
+        SpeechRechecks.quiet + (stopping ? SpeechRechecks.first : .zero)
+    }
+    private struct Handback {
+        let at: ContinuousClock.Instant
+        let uptime: TimeInterval
+        let stopping: Bool
+        var interrupted: ContinuousClock.Instant?
+
+        func accepts(_ now: ContinuousClock.Instant, onset: TimeInterval?, mediaGap: Int?) -> Bool {
+            guard now >= at else { return false }
+            // A delayed transcript with contiguous source audio is still
+            // the old utterance even after a long transport stall.
+            if let mediaGap, mediaGap <= SpeechRechecks.quietMS { return false }
+            if let onset {
+                guard uptime.isFinite, onset.isFinite, onset > uptime else { return false }
+                // Both a distinct recording interval and a fresh local run
+                // can establish a restart sooner than the untimed fallback.
+                if mediaGap != nil {
+                    let elapsed = Duration.seconds(min(12, onset - uptime))
+                    return elapsed <= at.duration(to: now)
+                        && elapsed >= (stopping ? SpeechRechecks.first : SpeechRechecks.first / 2)
+                }
+            }
+            // With no matching local onset, a pause must also be visible on
+            // the arrival clock. A blocked word restarts that quiet check.
+            guard at.duration(to: now) >= LiveOperator.handbackPause(stopping: stopping) else { return false }
+            return interrupted.map { $0.duration(to: now) >= SpeechRechecks.quiet } ?? true
+        }
+    }
+    private var handback: Handback?
+    public mutating func handBack(now:ContinuousClock.Instant = .now, stopping:Bool = false,
+                                  uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        // Repeated user touches cannot downgrade a still-pending stop.
+        let stopped = stopping || handback?.stopping == true
+        handback = Handback(at: now, uptime: uptime, stopping: stopped)
+        invalidate()
+        words = ""
+        quiet = true
+        turnStartMS = nil
+        turnOnset = nil
+        scores = nil
+    }
+    private var closed = false
+    private var warnedAt = [String:ContinuousClock.Instant]()
+    // Never expose message, param, IDs, or arbitrary server values in UI/logs.
+    private mutating func issue(_ data: Data, sessionError: Bool, now: ContinuousClock.Instant) throws -> Effect {
+        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String:Any]
+        let error = body?["error"] as? [String:Any]
+        let codes = [error?["code"], error?["type"], body?["code"]].compactMap { $0 as? String }
+        var fatal = sessionError || !ready || error?["fatal"] as? Bool == true || body?["fatal"] as? Bool == true ||
+            error?["recoverable"] as? Bool == false || body?["recoverable"] as? Bool == false
+        let reason: String
+        if codes.contains(where: ["invalid_api_key","authentication_error","permission_denied","permission_error","unauthorized"].contains) {
+            reason = "密钥或权限无效"; fatal = true
+        } else if codes.contains(where: ["insufficient_quota","billing_hard_limit_reached"].contains) {
+            reason = "可用额度不足"; fatal = true
+        } else if codes.contains(where: ["session_expired","session_closed","session_not_found","session_timeout"].contains) {
+            reason = "会话已失效"; fatal = true
+        } else if codes.contains("model_not_found") {
+            reason = "模型不可用"; fatal = true
+        } else if codes.contains(where: ["rate_limit_exceeded","rate_limit_error"].contains) {
+            reason = "请求频率受限"
+        } else if codes.contains("invalid_request_error") {
+            reason = "有一条请求未被接受"
+        } else if codes.contains("server_error") {
+            reason = "服务端处理出错"
+        } else {
+            reason = sessionError ? "会话出错" : "返回未分类错误"
+        }
+        // An error event is not a closed media transport. Coalesce repeated
+        // notices but keep the current speech and its request identity.
+        if fatal {
+            invalidate()
+            closed = true
+            ready = false
+            throw SailError("实时 API " + reason + "，已停止共享。")
+        }
+        if let last = warnedAt[reason], last.duration(to:now) < .seconds(5) { return .none }
+        warnedAt[reason] = now
+        // A rejected progress note must not erase a pending speech verdict.
+        // Never replay the note or infer a click/approval from the error.
+        return .warning("实时 API " + reason + "，仍在通话。")
+    }
+    private var words = "", caption = ""
+    private var captionEnd = -1
+    public private(set) var ready = false
+    private var admittedPrefix: String?
+    // Addressed but unfinished speech can outlive the short utterance.
+    // A declined tail must not be resurrected by the next positive delta.
+    private var directed = ""
+    private var committed = ""
+    private var carry = ""
+    private var burst = ""
+    public private(set) var leadingContext = ""
+    // If the latest delta was refused, rewind to the last directed
+    // position. This is text context only, never permission to act.
+    private struct SpellingRemainder {
+        let text: String
+        let task: UUID?
+        let isBrake: Bool
+    }
+    private var resumeSpelling: SpellingRemainder?
+    private var unfinishedSpeech: String {
+        guard !directed.isEmpty, directed.hasPrefix(committed) else { return "" }
+        return String(directed.dropFirst(committed.count)).trimmed
+    }
+    public init(id: String, decisions: Bool = true, afterTurn:Int = 0, currentProtocol: Bool = false) {
+        vocabulary = currentProtocol ? .current : nil
+        turn = max(0,afterTurn)
+        self.id = id
+        self.decisions = decisions
+    }
+
+    private mutating func admitted(think: Bool, proactive: ContinuousClock.Instant? = nil) -> Effect {
+        let context = leadingContext
+        invalidate()
+        activeDecisionAt = proactive
+        leadingContext = context
+        addressedDraft = true
+        admittedPrefix = words
+        committed = words
+        return .admit(turn, revision, words, think)
+    }
+
+    /// A quiet look can complete an already addressed phrase. It cannot
+    /// start another clause, override a refusal, or repeat a resolved turn.
+    public mutating func lookAfterPause(for number: Int) -> Effect {
+        guard number == turn, ready, !closed, latest != nil, let admittedPrefix,
+              LiveRevision.continues(words, after:admittedPrefix),
+              LiveRevision.compare(words, after:admittedPrefix) == .replaced,
+              speech.canFinishSpelling(words)
+        else { return .none }
+        return admitted(think:true)
+    }
+
+    /// A directed fragment may already identify a complete, reversible
+    /// opening. Never promote a refusal, a timer, or a superseded spelling.
+    public var canOfferOpening: Bool {
+        ready && !closed && !quiet && addressedDraft &&
+            (speech.canOfferOpening || (focusRevision != nil && focusRevision == speech.id))
+    }
+
+    /// A longer spelling of the same search lead settles the pending
+    /// revision. No second shortcut is needed, even after the trip ends.
+    package mutating func refreshFocusedSearch(for number: Int, words text: String) -> Effect {
+        guard ready, !closed, turn == number, speech.canOfferOpening, text == words,
+              !committed.isEmpty, SpokenContinuation.opensSearchField(committed),
+              SpokenContinuation.opensSearchField(text) else { return .none }
+        return admitted(think: false)
+    }
+
+    public mutating func takeOpening(for number: Int, words text: String) -> Effect {
+        guard canOfferOpening, number == turn, words == text else { return .none }
+        return admitted(think:false,proactive:activeDecisionAt)
+    }
+
+    /// Visual questions omit the wake word. Recheck the original spelling
+    /// against the conversation before claiming both sides in one turn.
+    public mutating func claimVisual(_ opening: VisualOpening, for question: DuplexConversation.ScreenQuestion,
+                                     turn number: Int, conversation: inout DuplexConversation?) -> Bool {
+        guard canOfferOpening, number == turn,
+              let current = conversation?.screenQuestion(words, mode: .automatic),
+              current.words.utf8.elementsEqual(question.words.utf8),
+              conversation?.admitVisual(opening, for: question) == true else { return false }
+        _ = admitted(think: false)
+        return true
+    }
+
+    // An addressed request can get another look even below the immediate
+    // threshold. Never turn an unscored change or an explicit wait into input.
+    public mutating func reconsiderSpeech(for number:Int, paused:Bool) -> Effect {
+        guard ready, !closed, number == turn, Self.canPreview(words) else { return .none }
+        if paused {
+            observedPause = speech.id
+            let result = lookAfterPause(for:number)
+            if result != .none { return result }
+        }
+        // New spelling arrived while Luna was still deciding. It can
+        // prepare a frame but cannot inherit the preceding input authority.
+        if !paused, latest != nil, addressedDraft, admittedPrefix == nil, !quiet,
+           let key = speech.id, previewed != key,
+           !LiveRevision.literal(words), !LocalIntent.isAsideOrRefusal(words),
+           !Boundary.sensitive(words), !ScreenReference.isIncomplete(words) {
+            previewed = key
+            return .prepare(turn,words)
+        }
+        guard addressedDraft, case .admit(let plan) = speech.receive(.look(paused: paused)) else { return .none }
+        return admitted(think: plan)
+    }
+
+    public func unseenClause(for number:Int) -> String? {
+        guard ready, !closed, number == turn, latest != nil, let admittedPrefix,
+              LiveRevision.continues(words,after:admittedPrefix),
+              case .added(let tail) = LiveRevision.compare(words,after:admittedPrefix),
+              !LocalIntent.isAsideOrRefusal(tail), !LiveRevision.literal(tail),
+              !Boundary.sensitive(words), !ScreenReference.isIncomplete(tail) else { return nil }
+        return words
+    }
+
+    public mutating func cancelObservation() {
+        if pending?.transcript == nil { cancelHandoff() }
+    }
+
+    public mutating func markQuiet() { quiet = true }
+    public mutating func cancelHandoff() { pending = nil; displaced = nil }
+    // Expire the decision token independently of the short-lived, directed
+    // context. A takeover or explicit rejection always clears both.
+    public mutating func expireSpeechToken() {
+        let fragment = unfinishedSpeech
+        let context = leadingContext
+        invalidate()
+        directed = fragment
+        leadingContext = context
+    }
+    private mutating func declineTail() {
+        let kept = committed
+        let checkpoint = directed != words && directed.hasPrefix(kept) ? directed : kept
+        // Keep the grammatical scope of a rejected interruption within
+        // this breath. Dropping a negator turns its verb into a command.
+        // Never restore an earlier positive instruction from a declined tail.
+        let scope = SpeechLexicon.controlSpelling(words)
+        let syntax = SpeechSyntax(scope)
+        let fragment = syntax.brake.flatMap { range -> String? in
+            guard !syntax.replacement, !syntax.reported, !syntax.literal, !syntax.incompleteQuote else { return nil }
+            return String(scope[range.lowerBound...])
+        }
+        invalidate()
+        committed = kept
+        resumeSpelling = SpellingRemainder(text: fragment ?? checkpoint, task: speech.progress.task,
+                                         isBrake: fragment != nil)
+    }
+    public mutating func invalidate() {
+        observedPause = nil
+        previewed = nil
+        directed = ""
+        leadingContext = ""
+        carry = ""
+        burst = ""
+        committed = ""
+        resumeSpelling = nil
+        admittedPrefix = nil
+        equivalentIDs.removeAll()
+        versions.removeAll()
+        prefixDecision = nil
+        splitLink = nil
+        focusRevision = nil
+        activeDecisionAt = nil
+        addressedDraft = false
+        speech.receive(.clear)
+        cancelHandoff()
+    }
+    // Live may finish a previously addressed, low-actionability turn.
+    // Timeout alone never promotes unjudged speech.
+    public mutating func expire(_ id: String, now: ContinuousClock.Instant = .now, allowSpeech: Bool = false) -> Effect {
+        guard let pending, pending.id == id, now >= pending.deadline else { return .none }
+        self.pending = nil
+        if let expiry = pending.speechExpiry, now >= expiry { return .none }
+        if pending.transcript == nil { visualPace.missed() } else { speechPace.missed() }
+        return fallback(for: pending, allowSpeech: allowSpeech)
+    }
+
+    private mutating func fallback(for handoff: Pending, allowSpeech: Bool) -> Effect {
+        guard let key = handoff.transcript else { return .observe(planFirst: false) }
+        guard allowSpeech, key == speech.id, speech.assessed else { return .none }
+        return reconsiderSpeech(for: key.turn, paused: false)
+    }
+
+    private mutating func resolve(_ verdict: LiveDecision, now: ContinuousClock.Instant) -> Effect {
+        guard let id = verdict.delegation_id, verdict.source_event_id == nil, verdict.source_event_type == nil,
+              let started = pending?.unanswered.removeValue(forKey:id), let handoff = pending else { return .none }
+        if handoff.unanswered.isEmpty { pending = nil }
+        if let expiry = handoff.speechExpiry, now >= expiry { return .none }
+        guard let answer = verdict.delegation, vocabulary == nil || answer.vocabulary == vocabulary else { return .none }
+        vocabulary = answer.vocabulary
+        let plan: Bool
+        let wait: Bool
+        switch answer {
+        case .target(.hold): return .none
+        case .target(.spokenStep), .target(.spokenGoal):
+            guard let anchor = handoff.anchor, let key = handoff.transcript,
+                  now < handoff.deadline, key.turn == turn, anchor.owner == speech.progress else { return .none }
+            speechPace.record(started.duration(to:now))
+            if case .target(.spokenGoal) = answer { plan = true } else { plan = false }
+            let result = startSpoken(anchor, key:key, plan:plan)
+            if result != .none || splitLink?.revision == anchor.revision { pending = nil }
+            return result
+        case .target(.pageReady), .target(.pageReview):
+            guard handoff.transcript == nil else { return .none }
+            if case .target(.pageReview) = answer { plan = true } else { plan = false }
+            wait = false
+        case .legacy(let oldPlan, let oldWait):
+            plan = oldPlan
+            wait = oldWait
+        }
+        let elapsed = started.duration(to:now)
+        if handoff.transcript == nil {
+            if now >= handoff.deadline { visualPace.missed() } else { visualPace.record(elapsed) }
+        } else if handoff.transcript == speech.id {
+            if now >= handoff.deadline { speechPace.missed() } else { speechPace.record(elapsed) }
+        }
+        // A visual refusal remains passive even when delivered after timeout.
+        // For directed speech it changes effort, not the address decision.
+        if wait && handoff.transcript == nil { return .none }
+        if wait || now >= handoff.deadline {
+            return fallback(for: handoff, allowSpeech: true)
+        }
+        guard let key = handoff.transcript else { return .observe(planFirst:plan) }
+        guard key == speech.id, !words.trimmed.isEmpty,
+              case .admit(let acceptedPlan) = speech.receive(.delegation(words, plan: plan))
+        else { return .none }
+        if case .legacy = answer { scores = nil }
+        return admitted(think: acceptedPlan)
+    }
+
+    /// A completed voice route and a keyed fragment can arrive in either
+    /// order. Both claim the same local revision through admitted() or
+    /// takeScoredOpening(). Neither supplies text to the other.
+    private mutating func startSpoken(_ anchor: VoiceAnchor, key: SpeechKey, plan: Bool) -> Effect {
+        let same = key == speech.id
+        guard latest != nil || (!same && speech.collecting && revision > anchor.revision) else { return .none }
+        let first: String
+        if same {
+            guard let usable = speech.spokenStart(words), usable == anchor.span else { return .none }
+            switch usable {
+            case .whole:
+                return admitted(think:plan, proactive:anchor.heard)
+            case .focus:
+                guard !plan, !quiet, admittedPrefix == nil, leadingContext.isEmpty else { return .none }
+                focusRevision = key
+                directed = words
+                addressedDraft = true
+                activeDecisionAt = anchor.heard
+                return .prepare(turn,words)
+            case .opening(let head):
+                first = head
+            }
+        } else {
+            guard admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty else { return .none }
+            switch anchor.continuation(in:words) {
+            case .partialLink:
+                guard speech.canClaimPrefix(anchor.words,reversibleOnly:true) else { return .none }
+                splitLink = SplitLink(head:anchor.words,revision:anchor.revision,owner:anchor.owner,
+                                      decision:nil,plan:plan,heard:anchor.heard)
+                return .none
+            case .independent(let head):
+                guard speech.canClaimPrefix(head,reversibleOnly:true) else { return .none }
+                first = head
+            case nil: return .none
+            }
+        }
+        guard admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty else { return .none }
+        if same { speech.closeSpelling() }
+        directed = first
+        addressedDraft = true
+        activeDecisionAt = anchor.heard
+        prefixDecision = (first, anchor.revision, plan, anchor.heard)
+        return .prepare(turn,words)
+    }
+
+    private func handoffAllowance(for key: SpeechKey?, at now: ContinuousClock.Instant) -> Duration {
+        guard key != nil else {
+            return quiet && speech.waitingForScreen ? visualPace.allowance : Self.handoffWait
+        }
+        // Never advance a speech timeout ahead of the ordinary safe early
+        // look measured from the *latest* word. Typing, input, ambiguous and
+        // unjudged requests do not participate in the shorter wait.
+        guard speech.hasDirectAssessment, canReviewEarly, let early = rechecks.early, let lastInput else {
+            return Self.handoffWait
+        }
+        let left = now.duration(to:lastInput.advanced(by:early))
+        return min(Self.handoffWait, max(speechPace.allowance, left))
+    }
+
+    private mutating func route(_ verdict: LiveDecision, now: ContinuousClock.Instant,
+                                automaticAfterPause: Bool) -> Effect {
+        let result = verdict.speech(planning:decisions,accepting:vocabulary)
+        // An unkeyed handoff, manual verdict or malformed frame must not
+        // consume the only outstanding transcript. A keyed refusal still
+        // closes its own spelling so a later reply cannot reverse it.
+        guard result != nil || verdict.source_event_id != nil,
+              let source = source(for: verdict, now: now), latest != nil || speech.collecting else { return .none }
+        if source != latest && !equivalentIDs.contains(source) {
+            guard let prior = versions.removeValue(forKey:source),
+                  prior.owner == speech.progress, prior.revision < revision,
+                  prior.length <= words.utf8.count,
+                  let prefix = String(bytes:words.utf8.prefix(prior.length),encoding:.utf8)
+            else { return .none }
+            // This result owns the head itself, not just its growing tail.
+            // Even a refusal must retire a still-unspent proposal for it.
+            if pending?.anchor?.revision == prior.revision { cancelHandoff() }
+            if splitLink?.revision == prior.revision { splitLink = nil }
+            guard let result else { return .none }
+            vocabulary = result.vocabulary
+            return preparePrefix(prefix, revision:prior.revision, decision:result, heard:prior.heard)
+        }
+        if let result { vocabulary = result.vocabulary }
+
+        guard latest != nil else { return .none }
+        prefixDecision = nil
+        versions.removeValue(forKey:source)
+        for id in equivalentIDs { versions.removeValue(forKey:id) }
+        equivalentIDs.removeAll()
+        scores = result?.scores
+        let outcome = speech.receive(.verdict(result, words))
+        // A newer unfinished continuation does not veto a separate first
+        // step whose own verdict is still crossing the network.
+        if !speech.collecting {
+            versions.removeAll()
+            splitLink = nil
+        }
+        switch outcome {
+        case .none: return .none
+        case .decline:
+            declineTail()
+            return .declined(turn)
+        case .collect:
+            directed = words
+            addressedDraft = true
+            if pending?.anchor?.continuation(in:words) == nil { cancelHandoff() }
+            return .none
+        case .admit(let plan):
+            // Live may combine deltas, so there may never be a result for
+            // the head alone. Never issue the dangling object as a command.
+            if admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty,
+               let result, result.stage == .ready || result.stage == .needsPlan,
+               let first = LiveRevision.firstBeforeFragment(words),
+               speech.canClaimPrefix(first,signal:result,reversibleOnly:true) {
+                directed = words
+                addressedDraft = true
+                prefixDecision = (first, revision, plan, lastInput ?? now)
+                speech.closeSpelling()
+                cancelHandoff()
+                return .prepare(turn,words)
+            }
+            return admitted(think: plan)
+        case .prepare:
+            admittedPrefix = nil
+            directed = words
+            addressedDraft = true
+            if speech.needsObject { cancelHandoff() }
+        }
+        // A timer may have fired before the answer arrived.
+        if automaticAfterPause && (quiet || (observedPause != nil && observedPause == speech.id)) {
+            let effect = reconsiderSpeech(for: turn, paused: true)
+            if effect != .none { return effect }
+        }
+        return .prepare(turn, words)
+    }
+
+    // A late answer can prepare its own intact clause. It cannot authorize
+    // the tail, change its effort or replace an active trigger.
+    private mutating func preparePrefix(_ earlier: String, revision: Int,
+                                        decision: LiveDecision.Speech, heard: ContinuousClock.Instant) -> Effect {
+        guard SpeechDecision.directed(decision), decision.stage != .unfinished, !earlier.isEmpty,
+              earlier.count > committed.count, speech.collecting || earlier.count > directed.count,
+              !LocalIntent.isAsideOrRefusal(words), !Boundary.sensitive(words) else { return .none }
+        if LiveRevision.waitingForLink(after:earlier,in:words) {
+            if admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty,
+               decision.stage == .ready || decision.stage == .needsPlan,
+               speech.canClaimPrefix(earlier,signal:decision,reversibleOnly:true) {
+                splitLink = SplitLink(head:earlier,revision:revision,owner:speech.progress,
+                                      decision:decision,plan:decision.planFirst,heard:heard)
+            }
+            return .none
+        }
+        guard LiveRevision.ownsStep(earlier, in:words) else { return .none }
+        if !speech.collecting { directed = earlier }
+        addressedDraft = true
+        let incomplete = LiveRevision.compare(words,after:earlier) == .unchanged
+        if admittedPrefix == nil && !LiveOpening.unfinished(earlier)
+            && speech.canClaimPrefix(earlier, signal: decision, reversibleOnly:incomplete || speech.collecting)
+            && ConversationCue.recognize(earlier) == nil {
+            prefixDecision = (earlier, revision, decision.planFirst, heard)
+        }
+        return .prepare(turn, words)
+    }
+
+    private mutating func resolveSplitLink(at now: ContinuousClock.Instant) {
+        guard let candidate = splitLink else { return }
+        splitLink = nil
+        guard candidate.owner == speech.progress, candidate.heard.duration(to:now) < Self.chatterLifetime,
+              admittedPrefix == nil, committed.isEmpty, leadingContext.isEmpty else { return }
+        if LiveRevision.waitingForLink(after:candidate.head,in:words) {
+            splitLink = candidate
+            return
+        }
+        guard let head = LiveRevision.separatedStep(in:words),
+              head.utf8.elementsEqual(candidate.head.trimmed.utf8),
+              speech.canClaimPrefix(head, signal:candidate.decision,reversibleOnly:true) else { return }
+        if candidate.decision == nil { activeDecisionAt = candidate.heard }
+        prefixDecision = (head, candidate.revision, candidate.plan, candidate.heard)
+    }
+
+    public mutating func consume(_ data: Data, now: ContinuousClock.Instant = .now,
+                                 automaticAfterPause: Bool = false) throws -> Effect {
+        try consume(data, now: now, automaticAfterPause: automaticAfterPause, claimOnset: { _ in nil })
+    }
+
+    package mutating func consume(_ data: Data, now: ContinuousClock.Instant = .now,
+                                  automaticAfterPause: Bool = false,
+                                  claimOnset: (Int?) -> TimeInterval?) throws -> Effect {
+        activeDecisionAt = nil
+        focusRevision = nil
+        guard !closed else { return .none }
+        guard data.count < 180000, let packet = try? JSONDecoder().decode(Packet.self, from: data) else {
+            throw SailError("通话事件格式错误。")
+        }
+        let e = packet.envelope
+        if let token = e.event_id {
+            guard !token.isEmpty, token.count <= 350, seen.insert(token).inserted else { return .none }
+        }
+        switch e.type {
+        case "session.started":
+            guard !ready, e.session?.id == id, e.session?.store != true else { throw SailError("实时会话身份不匹配。") }
+            ready = true
+            return .ready
+        case "session.closed":
+            ready = false
+            invalidate()
+            closed = true
+            return .stop
+        case "error", "session.error":
+            return try issue(data, sessionError:e.type == "session.error", now:now)
+        default: break
+        }
+        guard ready else { return .none }
+        switch e.type {
+        case LiveDecision.transcript, "session.output_transcript.delta":
+            guard let delta = e.delta, !delta.isEmpty,
+                  (e.start_ms ?? 0) >= 0, (e.end_ms ?? Int.max) >= (e.start_ms ?? 0)
+            else { return .none }
+            if e.type == "session.output_transcript.delta" {
+                if let finish = e.end_ms, finish < captionEnd { return .none }
+                if let start = e.start_ms, captionEnd >= 0, start - captionEnd > 1200 { caption = "" }
+                if let finish = e.end_ms { captionEnd = finish }
+                caption = String((caption + delta).suffix(500))
+                return .caption(caption)
+            }
+            // Correlation uses event IDs. The media clock, when available,
+            // describes the recording independently of delivery jitter.
+            if let lastTimedEnd, let finish = e.end_ms, finish < lastTimedEnd { return .none }
+            // A verdict on the previous utterance, a trailing syllable and
+            // a video delegation cannot reacquire control after a real touch.
+            let restarting = handback != nil
+            if let handback {
+                guard delta.count <= Self.speechLimit, delta.contains(where:{ $0.isLetter || $0.isNumber }) else {
+                    track(e.event_id ?? UUID().uuidString, now:now, suppressed:true)
+                    return .none
+                }
+                let gap = lastTimedEnd.flatMap { end -> Int? in
+                    if let start = e.start_ms { return start - end }
+                    // End-only evidence can rule out a pause, never prove one.
+                    if let finish = e.end_ms, finish - end <= SpeechRechecks.quietMS { return finish - end }
+                    return nil
+                }
+                // A known tail must not consume a queued onset belonging to
+                // a later utterance, even when the previous clock is missing.
+                let onset = (gap ?? Int.max) > SpeechRechecks.quietMS ? claimOnset(e.start_ms) : nil
+                let brake = ConversationCue.recognize(delta) == .stop
+                if brake || !handback.accepts(now, onset: onset, mediaGap: gap) {
+                    if let finish = e.end_ms { lastTimedEnd = finish }
+                    self.handback?.interrupted = now
+                    // Its delayed unkeyed verdict must not attach to the
+                    // next command. Never record a recoverable spelling.
+                    track(e.event_id ?? UUID().uuidString, now: now, suppressed: true)
+                    if brake {
+                        // Deliver only the local stop cue. No pending speech
+                        // key, forecast or delegation can reuse this turn.
+                        turn += 1
+                        return .words(turn, delta)
+                    }
+                    return .none
+                }
+                turnOnset = onset
+                self.handback = nil
+            }
+            let age = lastInput.map { $0.duration(to:now) } ?? .zero
+            // A timer can release a waiting action while the next delta is
+            // in transit. Contiguous media still belongs to this utterance,
+            // unless control was handed back, sealed, expired or withdrawn.
+            let boundary: Bool
+            let mediaGap: Int? = end.flatMap { prior in
+                guard let finish = e.end_ms, finish > prior, age < Self.chatterLifetime else { return nil }
+                if let start = e.start_ms, start >= prior { return start - prior }
+                // An end-only clock can prove continuity, not a pause.
+                return finish - prior <= SpeechRechecks.quietMS ? finish - prior : nil
+            }
+            let detachedFragment = speech.collecting && !speech.canJoinAudio && committed.isEmpty
+            let detachedRemainder = resumeSpelling.map { $0.task != speech.progress.task } ?? false
+            if detachedFragment || detachedRemainder {
+                // A task change, review or takeover invalidates the unfinished
+                // fragment even when the audio is contiguous.
+                boundary = true
+            } else if let mediaGap, !words.isEmpty, speech.id != nil || speech.canJoinAudio || !committed.isEmpty {
+                boundary = mediaGap > SpeechRechecks.quietMS
+            } else {
+                boundary = quiet || (e.start_ms.flatMap { start in end.map { start - $0 > SpeechRechecks.quietMS } }
+                    ?? (age > SpeechRechecks.quiet)) || age >= Self.chatterLifetime
+            }
+            let punctuation = !boundary && !words.trimmed.isEmpty &&
+                !LiveRevision.literal(words) && delta.allSatisfy { $0 == " " || "，,。".contains($0) }
+            if !punctuation {
+                equivalentIDs.removeAll()
+                // Only an unjudged voice proposal can still own an earlier
+                // clause. A legacy effort hint belongs to its exact words.
+                if pending?.anchor == nil || vocabulary == .legacy || speech.assessed { cancelHandoff() }
+            }
+            let mediaAge = (e.start_ms ?? 0) - (end ?? 0)
+            if !punctuation {
+                observedPause = nil
+                heardAt = speech.progress
+            }
+            cadence.append(start:e.start_ms, end:e.end_ms, at:now, boundary:boundary, punctuation:punctuation)
+            lastInput = now
+            quiet = false
+            if boundary {
+                let previous = unfinishedSpeech
+                let context = leadingContext
+                // A locally closed turn can still have a late negated verb.
+                // Carry only its brake, never an old executable prefix.
+                let scope = !detachedRemainder && resumeSpelling?.isBrake == true &&
+                    (mediaGap ?? Int.max) <= SpeechRechecks.quietMS ? resumeSpelling?.text : nil
+                let retain = !detachedFragment && !detachedRemainder && age < Self.chatterLifetime && mediaAge < 8000
+                    && !previous.isEmpty && !Boundary.sensitive(previous)
+                    && !LocalIntent.isAsideOrRefusal(previous) && !LiveRevision.literal(previous)
+                    && !ConversationCue.hasReplacement(previous) && ConversationCue.recognize(previous) == nil
+                invalidate()
+                turn += 1
+                turnStartMS = e.start_ms
+                if !restarting { turnOnset = claimOnset(e.start_ms) }
+                revision = 0
+                words = scope ?? ""
+                if retain {
+                    if SpokenContinuation.needsObject(previous) { carry = previous }
+                    let earlier = carry.isEmpty ? [context,previous] : [context]
+                    leadingContext = String(earlier.filter { !$0.isEmpty }.joined(separator:" ").suffix(Self.speechLimit))
+                }
+            } else if let resumeSpelling {
+                words = resumeSpelling.text
+                self.resumeSpelling = nil
+            }
+            revision += 1
+            end = e.end_ms
+            if let end { lastTimedEnd = end }
+            let token = e.event_id ?? UUID().uuidString
+            prefixDecision = nil
+            if !punctuation {
+                scores = nil
+                speech.receive(.spelling(SpeechKey(turn: turn, revision: revision), token,
+                                          extending:admittedPrefix != nil))
+            } else {
+                // Punctuation can reinforce a directed spelling, never
+                // reopen a resolved one or replace its verdict.
+                if let latest { equivalentIDs.insert(latest) }
+                speech.receive(.punctuation(token,sentenceEnd:delta.trimmed.last == "。"))
+            }
+            guard words.count + delta.count <= Self.speechLimit else {
+                invalidate()
+                words = ""
+                quiet = true
+                return .declined(turn)
+            }
+            let previous = words
+            if !carry.isEmpty {
+                burst += delta
+                words = SpokenContinuation.joined(carry,burst) ?? burst
+            } else { words += delta }
+            let rewritten = !previous.isEmpty && !words.hasPrefix(previous)
+            if rewritten { speech.receive(.interruption) }
+            if rewritten || (!carry.isEmpty && !words.utf8.starts(with:previous.utf8)) {
+                versions.removeAll()
+                equivalentIDs.removeAll()
+                splitLink = nil
+            }
+            if !speech.isAnswer(words), ConversationCue.cutsLiveInput(words, since:previous) {
+                speech.receive(.interruption)
+                committed = ""
+                admittedPrefix = nil
+                addressedDraft = false
+                directed = ""
+                leadingContext = ""
+                carry = ""
+                versions.removeAll()
+                splitLink = nil
+            }
+            if let anchor = pending?.anchor, !punctuation, rewritten || anchor.continuation(in:words) == nil {
+                cancelHandoff()
+            }
+            track(token,now:now)
+            resolveSplitLink(at:now)
+            return .words(turn, words)
+        case "decision.event":
+            guard let verdict = packet.decision, verdict.isFinal else { return .none }
+            if verdict.delegation_id != nil { return resolve(verdict, now: now) }
+            return route(verdict, now: now, automaticAfterPause: automaticAfterPause)
+        case "session.delegation.created":
+            guard handback == nil, let d = e.delegation, d.target == (decisions ? "decisions" : "client"),
+                (1...300).contains(d.id.count),
+                seen.insert("delegation/" + d.id).inserted
+            else { return .none }
+            guard decisions else { return .delegation(d.id) }
+            let key = speech.id
+            let relation: SpeechDecision.Relation?
+            let expiry: ContinuousClock.Instant?
+            if key != nil {
+                // An expired spelling never becomes a screen observation.
+                guard let kind = speech.handoffRelation(words,extending:admittedPrefix != nil),
+                      let end = cadence.speechExpiry(for:kind), now < end else { return .none }
+                relation = kind
+                expiry = end
+            } else {
+                // Avoid recycling a rejected or handled turn. Only a new
+                // receipt from the same task can show that its screen wait
+                // has advanced independently of the spoken command.
+                if let lastInput, lastInput.duration(to:now) < SpeechCadence.associationLimit {
+                    guard quiet, !words.isEmpty, committed == words, speech.waitingForScreen,
+                          let heardAt, heardAt.task == speech.progress.task, speech.progress.step > heardAt.step
+                    else { return .none }
+                }
+                relation = nil
+                expiry = nil
+            }
+            let anchor: VoiceAnchor?
+            if let key, let lastInput, latest != nil, key.turn == turn, vocabulary != .legacy,
+               let span = speech.spokenStart(words) {
+                if vocabulary == .current, let previous = pending, previous.transcript == key,
+                   previous.anchor?.owner == speech.progress, previous.anchor?.span == span, now < previous.deadline {
+                    pending?.unanswered[d.id] = now
+                    return .none
+                }
+                anchor = VoiceAnchor(owner:speech.progress,heard:lastInput,revision:revision,span:span,words:words)
+            } else { anchor = nil }
+            displaced = pending
+            let target = now.advanced(by:handoffAllowance(for:key,at:now))
+            // This is a validity limit, not a delay. The other path never
+            // waits for this timer and its receipt cancels the delegation.
+            let deadline = anchor != nil && vocabulary == .current ? (expiry ?? target) : min(target,expiry ?? target)
+            pending = Pending(id:d.id,unanswered:[d.id:now],deadline:deadline,transcript:key,relation:relation,
+                              speechExpiry:expiry,anchor:anchor)
+            return .awaitHandoff(d.id)
+        default: return .none
+        }
+    }
+}
